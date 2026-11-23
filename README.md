@@ -72,9 +72,11 @@ the **Weeks** tab, which has three modes:
   **Enter**/arrow keys to move down, **Esc** to undo a cell. Changes are *staged* (amber) and the totals,
   PRODN, wages and averages **recalculate live** (blue) as you type; nothing touches Excel until you press
   **Save to Excel**, which writes all staged cells as one verified, backed-up operation.
-  * **Add entry** strip: type one value per employee (and optionally a date). Each value goes into that employee's
-    next free entry cell, so the new entry looks like the rest of the sheet, and Enter saves. A date is written as
-    `d.m.yy` in the entry row's label cell, the same text format the workbook already uses.
+  * **Add Entry** (button under the week list): appends a new, empty week to the Excel file *below the last week*,
+    exactly like the weeks already there: the dates above it, the same employee columns, rows, borders, number
+    formats, row heights and formulas, all copied from the latest week. You pick the dates (default: the 7 days after
+    the last week). Then type the entries and press **Save to Excel**. Nothing existing is moved. The workbook is
+    backed up first, and a second new week is refused while the latest one is still empty.
   * Click an employee's column header to open their history. A week with a wrong date label shows a banner where
     you can correct how the app reads it (the Excel file is not changed).
 * **Find & Export**: filter builder (date range, week numbers, employees, cell type, value range, Excel row range,
@@ -91,6 +93,21 @@ reproduce the original weekly layout; use the complete workbook for that.
 
 ## What "same format in Excel" means here
 
+**New week:** the new block is a clone of the latest week (cell styles, row attributes such as heights and thick
+borders, labels, employee names, and every formula re-pointed at the new rows). Input cells and week-specific notes
+are left empty; the date label is the only new text. The spacing between weeks uses the most common gap of the last
+8 weeks (your sheet varies from 1 to 10 blank rows). **Check the copied constants:** formulas are copied as they are,
+including the wage rate and the fixed weekly amounts of the latest week, so confirm they are right for the new week.
+The empty week shows `#DIV/0!` in Avg pro until Days are entered, as a copied block does in Excel.
+
+**Excel's calculation index (`calcChain.xml`):** adding formulas makes the old index stale, so it is removed from the
+file (Excel rebuilds it silently and recalculates on open; Excel may ask to save when you close it). This is the only
+package part other than the sheet that changes when a week is added. It has been verified by reopening and
+re-parsing the result, but **I could not open it in Excel itself**: after your first Add Entry, open the file in
+Excel and look it over. A backup of the previous version is in `data/backups`.
+
+**Cell edits:** 
+
 New values are written into the sheet's existing, already formatted cells, so number format, borders, fonts and
 fills are the original ones. If a cell has no formatting record in the file at all (1 of 4,243 input cells in the
 reference workbook), the app creates it with the style of its nearest neighbour in the same row. Rows are never
@@ -98,6 +115,12 @@ inserted or deleted by the app: when an employee's column has no free entry cell
 full"), insert a row inside the entries in Excel, which also extends that week's TOTAL, and the app picks it up on
 the next save. In the reference workbook weeks 12, 15, 16, 40 and 43 are currently completely full; the recent
 weeks have 2 to 6 free rows.
+
+## Export folder
+
+Settings -> *Export folder* must be a **folder**, not a file (for example `C:\\Users\\you\\Documents\\Exports`), or left
+blank for the default `data/exports`. A file path, or a folder that cannot be created, is refused with a clear message
+instead of failing during an export. Quotes pasted around the path are ignored.
 
 ## Open questions for the workbook owner
 
@@ -108,7 +131,7 @@ count toward the start month.
 
 ## Tests
 
-`pip install -r requirements-dev.txt` then `python -m pytest`. `tests/ui_smoke.js` is an optional browser-level check (see its header). 72 tests cover: parser golden counts on the reference
+`pip install -r requirements-dev.txt` then `python -m pytest`. `tests/ui_smoke.js` is an optional browser-level check (see its header). 103 tests cover: parser golden counts on the reference
 workbook, formula parity for all 1,640 formulas, write-back fidelity (byte-identical parts, styles, formulas,
 dimensions), refusals, rollback on failed verification, locked-file queueing, Excel-wins conflicts, sync debounce and
 own-write suppression, start-up reconcile, backups and restore, exports and the API. A guard test fails if the
@@ -126,7 +149,7 @@ reference workbook in `tests/fixtures` is ever modified. Tests only use temporar
 * This was developed and tested on Linux with the real workbook. It has **not** been run on Windows with Excel
   holding the file open; the locked-file path is covered by a simulated lock. Try it on a copy first.
 
-## Upgrading from 1.0.0
+## Upgrading from 1.0.0 or 1.1.0
 
 Replace the program folder with the new one but **keep your `data` folder** (or pass `--data-dir`). The database is
 upgraded automatically and every workbook is re-read once on first start. Your Excel files are not touched by the

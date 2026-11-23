@@ -14,6 +14,7 @@ import math
 import os
 import re
 import zipfile
+from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
@@ -22,7 +23,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 from .db import file_sha256
-from .formula_eval import evaluate_all
+from .formula_eval import EvalError, Sheet, Unsupported, evaluate_all
 from .parser import load_eval_cells
 
 UNSUPPORTED_PARTS = ("xl/drawings/", "xl/charts/", "xl/pivotTables/", "xl/pivotCache/", "xl/externalLinks/",
@@ -269,9 +270,11 @@ def plan_edits(path, sheet_name, edits):
             "old_values": old_values, "unsupported_formulas": unsupported, "targets": set(norm), "inserted": inserted}
 
 
-def _write_zip(src, dest, replacements):
+def _write_zip(src, dest, replacements, drop=()):
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dest, "w") as zout:
         for info in zin.infolist():
+            if info.filename in drop:
+                continue
             data = replacements.get(info.filename, None)
             data = zin.read(info.filename) if data is None else data.encode("utf-8")
             zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
@@ -404,3 +407,302 @@ def edit_cell(path, sheet_name, coord, value, expected_sha, backup_cb=None):
     r["old_value"] = r["old_values"].get(coord.upper())
     r["new_value"] = value
     return r
+
+
+# --------------------------------------------------------------------------------------------
+# Appending a new weekly section
+# --------------------------------------------------------------------------------------------
+ROW_RE = re.compile(r'<row r="(\d+)"([^>]*?)(?:/>|>(.*?)</row>)', re.S)
+CONTENT_RE = re.compile(r"<v>|<f\b|<is>")
+LABEL_RE = re.compile(r"^\d{1,2}\.\d{1,2}\.\d{2} to \d{1,2}\.\d{1,2}\.\d{2}$")
+CALC_OVERRIDE_RE = re.compile(r"<Override\b[^>]*calcChain[^>]*/>")
+CALC_REL_RE = re.compile(r"<Relationship\b[^>]*calcChain[^>]*/>")
+
+
+def _xml_rows(xml):
+    return {int(m.group(1)): (m.group(2), m.group(3)) for m in ROW_RE.finditer(xml)}
+
+
+def _last_content(rows, lo, hi):
+    best = None
+    for r in range(lo, hi + 1):
+        body = rows.get(r, (None, None))[1]
+        if body and CONTENT_RE.search(body):
+            best = r
+    return best
+
+
+def _with_full_calc(wb_xml):
+    def calc_repl(m):
+        a = m.group(1)
+        return m.group(0) if "fullCalcOnLoad" in a else f'<calcPr{a} fullCalcOnLoad="1"{m.group(2)}>'
+    if "<calcPr" in wb_xml:
+        return re.sub(r"<calcPr\b([^>]*?)(/?)>", calc_repl, wb_xml, count=1)
+    return wb_xml.replace("</workbook>", '<calcPr fullCalcOnLoad="1"/></workbook>')
+
+
+def plan_append_week(path, sheet_name, label):
+    """Plan a new, empty weekly section appended below the last one, cloned from the latest week
+    (row attributes, styles, labels and formulas), so it has exactly the same format. Nothing existing moves."""
+    from openpyxl.formula.translate import Translator
+    from .config import INPUT_KINDS
+    from .parser import parse_workbook
+
+    label = " ".join(str(label).split())
+    if not LABEL_RE.match(label):
+        raise UnsupportedEdit("The week label must look like 14.11.26 to 20.11.26.")
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        bad = [n for n in names if n.startswith(UNSUPPORTED_PARTS)]
+        if bad:
+            raise ReadOnlyWorkbook(f"Workbook contains features that cannot be preserved safely ({bad[0]}). It is read-only.")
+        sheet_part = _sheet_part(zf, sheet_name)
+        sheet_xml = zf.read(sheet_part).decode("utf-8")
+        wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+        ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
+        rels_xml = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    if "<sheetProtection" in sheet_xml or "<workbookProtection" in wb_xml:
+        raise ReadOnlyWorkbook("Workbook or sheet protection is enabled. It is read-only.")
+    for tag in ("<mergeCell", "<conditionalFormatting", "<dataValidation", "<tableParts"):
+        if tag in sheet_xml:
+            raise ReadOnlyWorkbook("This workbook uses merged cells, conditional formatting or validation, which a new week "
+                                   "cannot copy safely. Add the week in Excel.")
+
+    parsed = parse_workbook(path)
+    secs = parsed.sections
+    if len(secs) < 2:
+        raise UnsupportedEdit("At least two weeks are needed to copy the layout from.")
+    prev, tmpl = secs[-2], secs[-1]
+    rows = _xml_rows(sheet_xml)
+    last_tmpl = _last_content(rows, tmpl.label_row, max(rows))
+    if last_tmpl is None:
+        raise UnsupportedEdit("Could not read the layout of the latest week.")
+    # Spacing between weeks varies in real workbooks (1 to 10 blank rows). Use the most common gap among the
+    # last 8 weeks and clone the styled spacer rows (if any) from the latest week pair that had exactly that gap.
+    pair_gaps = []
+    for a, b in zip(secs, secs[1:]):
+        lp = _last_content(rows, a.label_row, b.label_row - 1)
+        if lp is not None:
+            pair_gaps.append(list(range(lp + 1, b.label_row)))
+    size = Counter(len(g) for g in pair_gaps[-8:]).most_common(1)[0][0]
+    gap_src = next(g for g in reversed(pair_gaps) if len(g) == size)
+    xml_last = max(rows)
+    gap_start = xml_last + 1
+    new_start = xml_last + 1 + len(gap_src)
+    delta = new_start - tmpl.label_row
+
+    blank = {(c.row, c.col) for c in tmpl.cells if (c.employee_norm and c.kind in INPUT_KINDS) or c.kind == "note"}
+    date_rows = {r for (r, _k, _l, _i, d) in tmpl.rows if d}
+    orig = load_eval_cells(path, sheet_name)
+    new_formulas, new_consts, pairs = {}, {}, []
+
+    def clone_row(src, dst, is_block):
+        attrs, body = rows[src]
+        if body is None:
+            return f'<row r="{dst}"{attrs}/>'
+        cells = []
+        for m in CELL_RE.finditer(body):
+            coord, a, b = m.group(1), m.group(2), m.group(3)
+            col = _split(coord)[0]
+            nc = f"{col}{dst}"
+            pairs.append((coord, nc))
+            tm = re.search(r'\st="([^"]*)"', a)
+            t = tm.group(1) if tm else None
+            a_nt = re.sub(r'\st="[^"]*"', "", a)
+            if is_block and src == tmpl.label_row and col == "B":
+                cells.append(f'<c r="{nc}"{a_nt} t="inlineStr"><is><t>{escape(label)}</t></is></c>')
+            elif is_block and b and "<f" in b:
+                new_formulas[nc] = Translator(orig[coord][0], origin=coord).translate_formula(nc)
+                cells.append(("F", nc, a_nt))
+            elif is_block and ((src, col) in blank or (col == "B" and src in date_rows)):
+                cells.append(f'<c r="{nc}"{a_nt}/>')
+            elif b is None:
+                cells.append(f'<c r="{nc}"{a}/>')
+            else:
+                cells.append(f'<c r="{nc}"{a}>{b}</c>')
+                if t is None:
+                    vm = re.search(r"<v>(.*?)</v>", b)
+                    if vm:
+                        new_consts[nc] = float(vm.group(1))
+                elif t == "s":
+                    new_consts[nc] = "x"      # text label (only needed so formulas that touch it behave as in Excel)
+        return (f'<row r="{dst}"{attrs}>', cells, "</row>")
+
+    parts = []
+    for src in gap_src:
+        if src in rows:
+            parts.append(clone_row(src, gap_start + (src - gap_src[0]), False))
+    for src in range(tmpl.label_row, last_tmpl + 1):
+        if src in rows:
+            parts.append(clone_row(src, src + delta, True))
+    new_last = last_tmpl + delta
+
+    cells_all = dict(orig)
+    for nc, f in new_formulas.items():
+        cells_all[nc] = (f, None)
+    for nc, v in new_consts.items():
+        cells_all[nc] = (None, v)
+    sheet = Sheet(cells_all)
+    results = {}
+    for nc in new_formulas:
+        try:
+            results[nc] = ("ok", sheet.get(nc))
+        except EvalError as e:
+            results[nc] = ("err", e.code)
+        except Unsupported:
+            results[nc] = ("unsupported", None)
+
+    def fcell(nc, a_nt):
+        f = new_formulas[nc][1:] if new_formulas[nc].startswith("=") else new_formulas[nc]
+        fx, (tag, val) = f"<f>{escape(f)}</f>", results[nc]
+        if tag == "err":
+            return f'<c r="{nc}"{a_nt} t="e">{fx}<v>{val}</v></c>'
+        if tag == "ok":
+            if isinstance(val, str):
+                return f'<c r="{nc}"{a_nt} t="str">{fx}<v>{escape(val)}</v></c>'
+            return f'<c r="{nc}"{a_nt}>{fx}<v>{fmt_num(val)}</v></c>'
+        return f'<c r="{nc}"{a_nt}>{fx}</c>'
+
+    out = []
+    for p in parts:
+        if isinstance(p, str):
+            out.append(p)
+        else:
+            head, cells, tail = p
+            out.append(head + "".join(fcell(c[1], c[2]) if isinstance(c, tuple) else c for c in cells) + tail)
+    rows_xml = "".join(out)
+    new_sheet = sheet_xml.replace("</sheetData>", rows_xml + "</sheetData>", 1)
+    dm = re.search(r'<dimension ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/>', new_sheet)
+    if dm:
+        new_sheet = new_sheet.replace(
+            dm.group(0), f'<dimension ref="{dm.group(1)}{dm.group(2)}:{dm.group(3)}{max(int(dm.group(4)), new_last)}"/>', 1)
+
+    drop, new_ct, new_rels = [], ct_xml, rels_xml
+    if "xl/calcChain.xml" in names:   # Excel rebuilds this index itself; a stale one would trigger a repair prompt
+        drop.append("xl/calcChain.xml")
+        new_ct, new_rels = CALC_OVERRIDE_RE.sub("", ct_xml), CALC_REL_RE.sub("", rels_xml)
+    return {"sheet_part": sheet_part, "new_sheet": new_sheet, "new_wb": _with_full_calc(wb_xml), "new_ct": new_ct,
+            "new_rels": new_rels, "drop": drop, "rows_xml": rows_xml, "label": label, "pairs": pairs,
+            "first_row": new_start, "last_row": new_last, "formulas": len(new_formulas),
+            "unsupported": sum(1 for v in results.values() if v[0] == "unsupported"),
+            "tmpl_kinds": [k for (_r, k, *_x) in tmpl.rows], "tmpl_cols": [(c, h) for c, h, _n in tmpl.columns],
+            "tmpl_seq": tmpl.seq, "old_sections": len(secs), "old_formulas": parsed.report["formulas"]}
+
+
+def verify_append(orig_path, new_path, plan, sheet_name):
+    """Returns a list of problems (empty = verified)."""
+    from .config import INPUT_KINDS
+    from .parser import parse_workbook
+    problems = []
+    try:
+        with zipfile.ZipFile(orig_path) as a, zipfile.ZipFile(new_path) as b:
+            expect = [n for n in a.namelist() if n not in plan["drop"]]
+            if b.namelist() != expect:
+                problems.append("Package part list is not as expected.")
+            special = {plan["sheet_part"], "xl/workbook.xml", "[Content_Types].xml", "xl/_rels/workbook.xml.rels"}
+            for n in expect:
+                if n not in special and a.read(n) != b.read(n):
+                    problems.append(f"Part {n} changed unexpectedly.")
+            if a.read("xl/workbook.xml").decode().replace(' fullCalcOnLoad="1"', "") != \
+               b.read("xl/workbook.xml").decode().replace(' fullCalcOnLoad="1"', ""):
+                problems.append("workbook.xml changed beyond fullCalcOnLoad.")
+            if CALC_OVERRIDE_RE.sub("", a.read("[Content_Types].xml").decode()) != b.read("[Content_Types].xml").decode():
+                problems.append("[Content_Types].xml changed unexpectedly.")
+            if CALC_REL_RE.sub("", a.read("xl/_rels/workbook.xml.rels").decode()) != b.read("xl/_rels/workbook.xml.rels").decode():
+                problems.append("workbook.xml.rels changed unexpectedly.")
+            for part in special:
+                ET.fromstring(b.read(part))      # every touched XML part must be well-formed
+            sa, sb = a.read(plan["sheet_part"]).decode(), b.read(plan["sheet_part"]).decode()
+    except Exception as exc:
+        return [f"Could not compare packages: {exc}"]
+    dim = re.compile(r'<dimension ref="[^"]*"/>')
+    if dim.sub("", sb.replace(plan["rows_xml"], "", 1)) != dim.sub("", sa):
+        problems.append("Existing rows changed.")
+    try:
+        wa, wb_ = load_workbook(orig_path), load_workbook(new_path)
+        sa_, sb_ = wa[sheet_name] if sheet_name else wa.worksheets[0], wb_[sheet_name] if sheet_name else wb_.worksheets[0]
+        if sb_.max_row != plan["last_row"]:
+            problems.append("Worksheet does not end where expected.")
+        for row in sa_.iter_rows():
+            for c in row:
+                d = sb_[c.coordinate]
+                if c._style != d._style or c.value != d.value:
+                    problems.append(f"Existing cell {c.coordinate} changed")
+                    break
+            else:
+                continue
+            break
+        for src, dst in plan["pairs"]:
+            if sa_[src]._style != sb_[dst]._style:
+                problems.append(f"New cell {dst} does not have the format of {src}")
+                break
+        for k, dim_ in sa_.row_dimensions.items():
+            if dim_.height != sb_.row_dimensions[k].height:
+                problems.append(f"Row height changed at {k}")
+                break
+    except Exception as exc:
+        problems.append(f"Workbook does not reopen cleanly: {exc}")
+        return problems
+    try:
+        res = parse_workbook(new_path)
+        new = res.sections[-1]
+        if len(res.sections) != plan["old_sections"] + 1:
+            problems.append("The new week was not recognised as one extra section.")
+        elif new.label_raw.strip() != plan["label"]:
+            problems.append("The new week has the wrong date label.")
+        elif [k for (_r, k, *_x) in new.rows] != plan["tmpl_kinds"]:
+            problems.append("The new week does not have the same rows as the week it was copied from.")
+        elif [(c, h) for c, h, _n in new.columns] != plan["tmpl_cols"]:
+            problems.append("The new week does not have the same employee columns.")
+        elif any(c.value_num is not None or c.value_text for c in new.cells if c.employee_norm and c.kind in INPUT_KINDS):
+            problems.append("The new week is not empty.")
+        elif res.report["formulas"] != plan["old_formulas"] + plan["formulas"]:
+            problems.append("Unexpected number of formulas.")
+        cells = load_eval_cells(new_path, sheet_name)
+        for c, (tag, val) in evaluate_all(cells).items():
+            cached = cells[c][1]
+            if tag == "ok" and not isinstance(val, str) and _differs(val, cached):
+                problems.append(f"Cached value at {c} is inconsistent")
+                break
+            if tag == "err" and cached != val:
+                problems.append(f"Cached error at {c} is inconsistent")
+                break
+    except Exception as exc:
+        problems.append(f"Consistency check failed: {exc}")
+    return problems
+
+
+def append_week(path, sheet_name, label, expected_sha, backup_cb=None, discard_backup_cb=None):
+    """Append an empty week below the last one: hash check, lock probe, plan, write temp, verify, backup, atomic replace."""
+    path = Path(path)
+    if file_sha256(path) != expected_sha:
+        raise StaleWorkbook("The workbook changed in Excel since it was last read.")
+    _probe_writable(path)
+    plan = plan_append_week(path, sheet_name, label)
+    tmp = path.with_name(f".{path.stem}.week-tmp{path.suffix}")
+    try:
+        _write_zip(path, tmp, {plan["sheet_part"]: plan["new_sheet"], "xl/workbook.xml": plan["new_wb"],
+                               "[Content_Types].xml": plan["new_ct"], "xl/_rels/workbook.xml.rels": plan["new_rels"]}, drop=plan["drop"])
+        problems = verify_append(path, tmp, plan, sheet_name)
+        if problems:
+            raise WriterError("Verification failed; the workbook was not changed: " + "; ".join(problems[:3]))
+        new_sha = file_sha256(tmp)
+        backup = backup_cb() if backup_cb else None
+        try:
+            if file_sha256(path) != expected_sha:
+                raise StaleWorkbook("The workbook changed in Excel while the new week was being prepared.")
+            try:
+                os.replace(tmp, path)
+            except PermissionError:
+                raise WorkbookLocked("The workbook is open in Excel and cannot be written right now.")
+        except WriterError:
+            if backup and discard_backup_cb:
+                discard_backup_cb(backup)
+            raise
+        if file_sha256(path) != new_sha:
+            raise WriterError("Post-write check failed.")
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"label": plan["label"], "first_row": plan["first_row"], "last_row": plan["last_row"],
+            "formulas_created": plan["formulas"], "unsupported_formulas": plan["unsupported"],
+            "copied_from_week": plan["tmpl_seq"], "new_sha": new_sha, "backup": backup}

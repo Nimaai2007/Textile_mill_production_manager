@@ -60,6 +60,12 @@ class CellsBody(BaseModel):
     edits: list[EditItem]
 
 
+class NewWeekBody(BaseModel):
+    workbook_id: int
+    week_start: str
+    week_end: str
+
+
 class AliasBody(BaseModel):
     alias_norm: str
     canonical_norm: str
@@ -97,6 +103,11 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
     @app.exception_handler(ServiceError)
     async def _svc_err(_req: Request, exc: ServiceError):
         return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+    @app.exception_handler(Exception)
+    async def _unexpected(_req: Request, exc: Exception):
+        # Anything unforeseen becomes a readable message in the UI instead of a bare "Internal Server Error".
+        return JSONResponse({"detail": f"Unexpected error ({type(exc).__name__}): {exc}"}, status_code=500)
 
     def q(fn):
         conn = svc.conn()
@@ -204,6 +215,14 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
     def put_cell(b: CellBody):
         return svc.edit_cell(b.workbook_id, b.row, b.col, b.value)
 
+    @app.get("/api/new-week")
+    def new_week_suggestion(workbook_id: int):
+        return svc.suggest_week(workbook_id)
+
+    @app.post("/api/new-week")
+    def new_week(b: NewWeekBody):
+        return svc.add_week(b.workbook_id, b.week_start, b.week_end)
+
     @app.put("/api/cells")
     def put_cells(b: CellsBody):
         return svc.edit_cells(b.workbook_id, [e.model_dump() for e in b.edits])
@@ -263,7 +282,7 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
 
     @app.put("/api/settings")
     def put_settings(values: dict):
-        return q(lambda c: db.set_settings(c, values))
+        return svc.save_settings(values)
 
     @app.post("/api/open-folder")
     def open_folder(body: dict):

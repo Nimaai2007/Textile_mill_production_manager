@@ -27,7 +27,11 @@ async function api(method, url, body) {
   const r = await fetch(url, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
   let data = null;
   try { data = await r.json(); } catch (_) { /* empty body */ }
-  if (!r.ok) throw new Error((data && (data.detail && (data.detail.message || JSON.stringify(data.detail)))) || r.statusText);
+  if (!r.ok) {
+    const det = data && data.detail;
+    const msg = typeof det === "string" ? det : Array.isArray(det) ? det.map(e => e.msg || JSON.stringify(e)).join("; ") : det && (det.message || JSON.stringify(det));
+    throw new Error(msg || r.statusText);
+  }
   return data;
 }
 const fmt = (n, d = 2) => (n == null || Number.isNaN(n)) ? "—" : Number(n).toLocaleString(undefined, { maximumFractionDigits: d });
@@ -51,8 +55,7 @@ const NAV = [["weeks", "Weeks"], ["workbooks", "Workbooks"], ["settings", "Setti
 
 const S = {
   view: "weeks", mode: "sheet", wid: null, status: null, week: null, emp: null, weekSearch: "",
-  stage: new Map(),                         // "row|col" -> {row, col, value | text, strip}
-  strip: { date: "", vals: {} },
+  stage: new Map(),                         // "row|col" -> {row, col, value}
   f: { dateFrom: "", dateTo: "", weeks: "", emps: [], kinds: [], vmin: "", vmax: "", rmin: "", rmax: "", text: "" },
   sort: { key: null, dir: 1 }, lastExport: null, report: null, highlight: null, focusKey: null,
 };
@@ -63,7 +66,7 @@ const dirty = () => S.stage.size > 0;
 function confirmLeave() {
   if (!dirty()) return true;
   if (!confirm(`You have ${S.stage.size} unsaved change(s). Discard them?`)) return false;
-  S.stage.clear(); S.strip = { date: "", vals: {} };
+  S.stage.clear();
   return true;
 }
 
@@ -162,7 +165,6 @@ async function vWeeks() {
 
 /* ---- sheet mode: the workbook, week by week, editable like Excel */
 const NUM = /^-?(\d+\.?\d*|\.\d+)$/;
-const fmtDate = iso => { const [y, m, d] = iso.split("-"); return `${+d}.${+m}.${y.slice(2)}`; };
 let previewTimer, previewSeq = 0;
 
 async function sheetMode() {
@@ -176,26 +178,30 @@ async function sheetMode() {
   const goWeek = id => { if (!confirmLeave()) return; S.week = id; render(); };
   const q = S.weekSearch.trim().toLowerCase();
   const shown = list.filter(w => !q || `week ${w.seq} ${w.label_raw}`.toLowerCase().includes(q));
-  const side = el("div", { class: "weeklist" },
+  const weekList = el("div", { class: "weeklist" },
     el("input", { class: "search", type: "search", placeholder: "Find a week…", value: S.weekSearch, "aria-label": "Find a week", "data-key": "weekSearch",
       oninput: e => { S.weekSearch = e.target.value; S.focusKey = "weekSearch"; render(); } }),
     shown.map(w => el("button", { class: w.id === S.week ? "on" : "", onclick: () => goWeek(w.id) },
       `Week ${w.seq}`, el("small", {}, w.label_raw + (w.date_status === "warn" || w.date_status === "invalid" ? "  ⚠" : "")),
       w.production != null ? el("small", {}, "Production ", el("b", {}, fmt(w.production))) : null)));
+  const side = el("div", { class: "sidecol" }, weekList,
+    el("button", { class: "btn pri addweek", onclick: openNewWeek, title: "Adds an empty week below the last one, in the same format" },
+      "Add Entry", el("small", {}, "new empty week")));
   const s = grid.section;
   const toolbar = el("div", { class: "toolbar" },
     el("button", { class: "btn sm", disabled: idx <= 0, onclick: () => goWeek(list[idx - 1].id), "aria-label": "Previous week" }, "‹ Prev"),
     el("h2", {}, `Week ${s.seq}: ${s.label_raw}`),
     el("button", { class: "btn sm", disabled: idx >= list.length - 1, onclick: () => goWeek(list[idx + 1].id), "aria-label": "Next week" }, "Next ›"),
-    el("button", { class: "btn sm", disabled: idx >= list.length - 1, onclick: () => goWeek(list[list.length - 1].id) }, "Latest"));
+    el("button", { class: "btn sm", disabled: idx >= list.length - 1, onclick: () => goWeek(list[list.length - 1].id) }, "Latest"),
+    el("button", { class: "btn pri", id: "saveBtn", disabled: true, onclick: saveStaged, title: "Writes your changes into the Excel file" }, "Save to Excel"));
   const savebar = el("div", { class: "savebar", id: "savebar", hidden: true },
     el("span", { id: "savetext" }),
-    el("span", { class: "row" }, el("button", { class: "btn", onclick: () => { S.stage.clear(); S.strip = { date: "", vals: {} }; render(); } }, "Discard"),
+    el("span", { class: "row" }, el("button", { class: "btn", onclick: () => { S.stage.clear(); render(); } }, "Discard"),
       el("button", { class: "btn pri", onclick: saveStaged }, "Save to Excel")));
   const out = el("div", { class: "split" }, side, el("div", {},
     toolbar, dateFix(s),
-    el("p", { class: "sub", style: "margin-bottom:10px" }, "Click any white cell and type, like Excel. Tab moves right, Enter moves down. Totals recalculate as you type; nothing is written until you press Save to Excel."),
-    stripCard(grid), renderGrid(grid), savebar));
+    el("p", { class: "sub", style: "margin-bottom:10px" }, "Click any white cell and type, like Excel. Tab moves right, Enter moves down. Totals recalculate as you type; nothing is written until you press Save to Excel. Use Add Entry to start the next week."),
+    renderGrid(grid), savebar));
   return out;
 }
 function dateFix(s) {
@@ -208,24 +214,6 @@ function dateFix(s) {
         await api("POST", "/api/week-override", { section_id: s.id, week_start: a.value, week_end: b.value, reason: "corrected in app" });
         toast("Dates corrected."); render();
       }) }, "Use these dates")));
-}
-function stripCard(grid) {
-  S.stripEls = {};
-  const free = col => grid.rows.filter(r => r.kind === "entry" && r.cells[col] && r.cells[col].editable && r.cells[col].v == null).length;
-  const fields = grid.columns.map(c => {
-    const inp = el("input", { type: "text", inputmode: "decimal", placeholder: "—", autocomplete: "off", "aria-label": `New entry for ${c.employee}`, value: S.strip.vals[c.col] || "",
-      oninput: e => { S.strip.vals[c.col] = e.target.value; applyStrip(); },
-      onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); saveStaged(); } } });
-    S.stripEls[c.col] = inp;
-    const n = free(c.col);
-    return el("label", { class: "sf" }, c.employee, inp, el("small", { class: n ? "" : "warn" }, n ? `${n} free` : "column full"));
-  });
-  const date = el("input", { type: "date", value: S.strip.date, "aria-label": "Entry date", onchange: e => { S.strip.date = e.target.value; applyStrip(); } });
-  return el("div", { class: "card strip" },
-    el("div", { class: "strip-h" }, el("strong", {}, "Add entry"),
-      el("span", { class: "muted" }, "Type a value per employee. Each lands in that employee's next free entry cell, in the same format as the rest of the sheet. Enter saves.")),
-    el("div", { class: "row" }, el("label", { class: "sf" }, "Date (optional)", date), fields,
-      el("button", { class: "btn", onclick: () => { clearStrip(); } }, "Clear")));
 }
 function renderGrid(grid) {
   S.inputs = new Map(); S.calc = new Map(); S.labelTd = new Map(); S.rowObj = new Map();
@@ -265,10 +253,10 @@ function onCellInput(inp) {
   const raw = inp.value.trim().replace(/,/g, "");
   const orig = inp.dataset.orig === "" ? null : Number(inp.dataset.orig);
   if (raw !== "" && !NUM.test(raw)) { td.classList.add("bad"); return; }
-  td.classList.remove("bad", "strip-staged");
+  td.classList.remove("bad");
   const val = raw === "" ? null : Number(raw);
   if ((val === null && orig === null) || (val !== null && orig !== null && Math.abs(val - orig) < 1e-9)) { S.stage.delete(key); td.classList.remove("staged"); }
-  else { S.stage.set(key, { row, col, value: val, strip: false }); td.classList.add("staged"); }
+  else { S.stage.set(key, { row, col, value: val }); td.classList.add("staged"); }
   updateBar(); schedulePreview();
 }
 function cellKey(e, inp) {
@@ -281,54 +269,12 @@ function cellKey(e, inp) {
   const next = colInputs[colInputs.findIndex(i => +i.dataset.row === row) + dir];
   if (next) next.focus();
 }
-function revertCell(e) {
-  if (e.col === "B") { const td = S.labelTd.get(e.row); if (td) { td.textContent = td.dataset.orig; td.classList.remove("strip-staged"); } return; }
-  const inp = S.inputs.get(`${e.row}|${e.col}`);
-  if (!inp) return;
-  inp.value = inp.dataset.orig === "" ? "" : disp(Number(inp.dataset.orig));
-  inp.closest("td").classList.remove("staged", "strip-staged", "bad");
-}
-function applyStrip() {
-  for (const [k, e] of [...S.stage]) if (e.strip) { S.stage.delete(k); revertCell(e); }
-  const usedRows = new Set();
-  for (const c of S.grid.columns) {
-    const raw = (S.strip.vals[c.col] || "").trim().replace(/,/g, ""), field = S.stripEls[c.col];
-    field.classList.remove("bad"); field.title = "";
-    if (!raw) continue;
-    if (!NUM.test(raw)) { field.classList.add("bad"); continue; }
-    const target = S.grid.rows.find(r => r.kind === "entry" && r.cells[c.col] && r.cells[c.col].editable && r.cells[c.col].v == null && !S.stage.has(`${r.row}|${c.col}`));
-    if (!target) { field.classList.add("bad"); field.title = "No free entry cell left in this column. Insert a row in Excel."; continue; }
-    const inp = S.inputs.get(`${target.row}|${c.col}`);
-    inp.value = raw;
-    inp.closest("td").classList.add("strip-staged");
-    S.stage.set(`${target.row}|${c.col}`, { row: target.row, col: c.col, value: Number(raw), strip: true });
-    usedRows.add(target.row);
-  }
-  if (S.strip.date) {
-    const text = fmtDate(S.strip.date);
-    for (const row of usedRows) {
-      const r = S.rowObj.get(row);
-      if (r && !r.label && !r.entry_date) {
-        S.stage.set(`${row}|B`, { row, col: "B", text, strip: true });
-        const td = S.labelTd.get(row); td.textContent = text; td.classList.add("strip-staged");
-      }
-    }
-  }
-  updateBar(); schedulePreview();
-}
-function clearStrip() {
-  for (const [k, e] of [...S.stage]) if (e.strip) { S.stage.delete(k); revertCell(e); }
-  S.strip = { date: "", vals: {} };
-  for (const inp of Object.values(S.stripEls || {})) { inp.value = ""; inp.classList.remove("bad"); }
-  const d = $(".strip input[type=date]"); if (d) d.value = "";
-  updateBar(); schedulePreview();
-}
 function updateBar() {
   const bar = $("#savebar"); if (!bar) return;
   const n = S.stage.size;
   bar.hidden = n === 0;
-  const cells = [...S.stage.values()].filter(e => e.text == null).length;
-  $("#savetext").textContent = `${cells} cell${cells === 1 ? "" : "s"} changed` + (n > cells ? ` · ${n - cells} date label${n - cells === 1 ? "" : "s"}` : "") + ". Not saved to Excel yet.";
+  const btn = $("#saveBtn"); if (btn) btn.disabled = n === 0;
+  $("#savetext").textContent = `${n} cell${n === 1 ? "" : "s"} changed. Not saved to Excel yet.`;
 }
 function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(runPreview, 220); }
 async function runPreview() {
@@ -350,9 +296,45 @@ const saveStaged = guard(async () => {
   if (!dirty()) { toast("Nothing to save."); return; }
   const edits = [...S.stage.values()].map(e => e.text != null ? { row: e.row, col: e.col, text: e.text } : { row: e.row, col: e.col, value: e.value });
   const r = await api("PUT", "/api/cells", { workbook_id: curWid(), edits });
-  S.stage.clear(); S.strip = { date: "", vals: {} };
+  S.stage.clear();
   toast(r.queued ? r.message : `Saved to Excel: ${r.cells_written} cell(s)` + (r.cells_created ? `, ${r.cells_created} created in the sheet's format` : "") + ". Totals updated.");
   await poll(); render();
+});
+
+/* ---- Add Entry: append a new empty week below the last one (same format as the latest week) */
+const openNewWeek = guard(async () => {
+  if (!confirmLeave()) return;
+  const wid = curWid();
+  const sug = await api("GET", "/api/new-week?workbook_id=" + wid);
+  const start = el("input", { type: "date", value: sug.start, "aria-label": "Week starts" });
+  const end = el("input", { type: "date", value: sug.end, "aria-label": "Week ends" });
+  start.addEventListener("change", () => {
+    if (!start.value) return;
+    const d = new Date(start.value + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 6);
+    end.value = d.toISOString().slice(0, 10);
+  });
+  const close = () => { back.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = e => { if (e.key === "Escape") close(); };
+  const create = el("button", { class: "btn pri", disabled: sug.last_is_empty, onclick: guard(async () => {
+    create.disabled = true;
+    try {
+      const r = await api("POST", "/api/new-week", { workbook_id: wid, week_start: start.value, week_end: end.value });
+      S.week = r.section_id; close();
+      toast(`Week ${r.seq} (${r.label}) added to the Excel file below Week ${sug.last_seq}. Type the entries, then Save to Excel.`);
+      await poll(); render();
+    } finally { create.disabled = false; }
+  }) }, "Create week");
+  const back = el("div", { class: "modal-back", role: "dialog", "aria-modal": "true", "aria-label": "Add Entry: new week", onclick: e => { if (e.target === back) close(); } },
+    el("div", { class: "modal" },
+      el("h2", {}, "Add Entry: new week"),
+      sug.last_is_empty
+        ? el("div", { class: "banner" }, `Week ${sug.last_seq} (${sug.last_label.trim()}) is still empty. Fill it in before adding another week.`)
+        : el("p", { class: "muted" }, `Adds an empty week below Week ${sug.last_seq} (${sug.last_label.trim()}) in your Excel file, with the same layout, formatting, formulas and employee columns, and the dates above it like every other week. Your workbook is backed up first.`),
+      el("div", { class: "row", style: "margin:12px 0" }, el("label", {}, "Week starts", start), el("label", {}, "Week ends", end)),
+      el("div", { class: "row", style: "justify-content:flex-end" }, el("button", { class: "btn", onclick: close }, "Cancel"), create)));
+  document.body.append(back);
+  document.addEventListener("keydown", onKey);
+  start.focus();
 });
 
 /* ---- find & export mode (filters, live calculations, exports) */

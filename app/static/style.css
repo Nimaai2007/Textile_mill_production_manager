@@ -125,3 +125,12 @@ pre{background:var(--soft);border:1px solid var(--line);border-radius:10px;paddi
 .banner input{padding:4px 8px}
 tr.click{cursor:pointer}
 @media (prefers-reduced-motion:reduce){.flash{animation:none;background:#ffe38a}}
+
+/* ---- Add Entry (new week) ---- */
+.sidecol{display:flex;flex-direction:column;gap:10px;position:sticky;top:0}
+.sidecol .weeklist{max-height:62vh}
+.addweek{display:flex;flex-direction:column;align-items:center;gap:1px;padding:10px 14px;font-weight:600;border-radius:12px}
+.addweek small{font-weight:400;opacity:.85;font-size:11.5px}
+.modal-back{position:fixed;inset:0;background:rgba(20,20,25,.4);display:grid;place-items:center;z-index:30;padding:16px}
+.modal{background:var(--surface);border-radius:18px;padding:22px 24px;width:min(540px,100%);box-shadow:0 18px 48px rgba(0,0,0,.25)}
+.modal h2{font-size:18px;margin:0 0 8px}

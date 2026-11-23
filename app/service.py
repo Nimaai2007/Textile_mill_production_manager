@@ -27,9 +27,46 @@ class Service:
     def conn(self):
         return db.connect(self.db_path)
 
+    def resolve_export_dir(self, raw):
+        """The export folder, created if needed. Raises a clear ServiceError (never a crash) if it cannot be used."""
+        raw = (raw or "").strip().strip('"')
+        p = Path(raw).expanduser() if raw else self.data / "exports"
+        if p.exists() and not p.is_dir():
+            raise ServiceError(f"The export folder is set to a file, not a folder: {p}. Open Settings & Backups and clear the "
+                               f"'Export folder' box (or enter a folder such as C:\\Users\\you\\Documents\\Exports).", 400)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ServiceError(f"The export folder cannot be used ({p}): {exc.strerror or exc}. "
+                               f"Choose another folder in Settings & Backups.", 400)
+        return p
+
     def export_dir(self, conn):
-        s = db.get_settings(conn)
-        return Path(s["export_dir"]) if s.get("export_dir") else self.data / "exports"
+        return self.resolve_export_dir(db.get_settings(conn).get("export_dir"))
+
+    def save_settings(self, values):
+        clean = {}
+        if "export_dir" in values:
+            raw = str(values["export_dir"] or "").strip().strip('"')
+            if raw:
+                self.resolve_export_dir(raw)      # rejects files and unusable paths before saving
+            clean["export_dir"] = raw
+        for key, lo, hi in (("sync_interval_sec", 1, 600), ("backup_keep", 1, 1000)):
+            if key in values:
+                try:
+                    v = int(values[key])
+                except (TypeError, ValueError):
+                    raise ServiceError(f"{key} must be a whole number.", 400)
+                if not lo <= v <= hi:
+                    raise ServiceError(f"{key} must be between {lo} and {hi}.", 400)
+                clean[key] = v
+        if "month_rule" in values:
+            clean["month_rule"] = values["month_rule"]
+        conn = self.conn()
+        try:
+            return db.set_settings(conn, clean)
+        finally:
+            conn.close()
 
     # ---------------------------------------------------------- workbooks
     def register(self, path):
@@ -210,6 +247,82 @@ class Service:
                                   "applied" if ok else "applied-unverified", f"{info['dependents_updated']} dependent value(s) refreshed", bid)
                 return {"queued": False, "applied": True, "verified": ok, "cells_written": info["cells_written"],
                         "cells_created": info["cells_created"], "dependents_updated": info["dependents_updated"]}
+            finally:
+                conn.close()
+
+    # --------------------------------------------------------- new week
+    def suggest_week(self, wid):
+        """Defaults for the 'Add Entry' dialog: the 7 days after the latest week."""
+        from datetime import date, timedelta
+        conn = self.conn()
+        try:
+            last = conn.execute("SELECT * FROM sections WHERE workbook_id=? ORDER BY seq DESC LIMIT 1", (wid,)).fetchone()
+            if last is None:
+                raise ServiceError("This workbook has no weekly sections to copy the layout from.", 409)
+            filled = conn.execute("SELECT COUNT(*) FROM cells WHERE section_id=? AND kind IN ('entry','ob','pc','waste','cb','days') "
+                                  "AND value_num IS NOT NULL", (last["id"],)).fetchone()[0]
+            try:
+                start = date.fromisoformat(last["week_end"]) + timedelta(days=1) if last["week_end"] else date.today()
+            except ValueError:
+                start = date.today()
+            return {"last_seq": last["seq"], "last_label": last["label_raw"], "last_end": last["week_end"],
+                    "start": start.isoformat(), "end": (start + timedelta(days=6)).isoformat(), "last_is_empty": filled == 0}
+        finally:
+            conn.close()
+
+    def add_week(self, wid, start, end):
+        """Append an empty week below the last one, cloned from it (layout, styles, formulas), as one verified, backed-up write."""
+        from datetime import date
+        from .parser import load_profile
+        try:
+            d1, d2 = date.fromisoformat(start), date.fromisoformat(end)
+        except (TypeError, ValueError):
+            raise ServiceError("Choose a valid start and end date for the new week.", 400)
+        max_span = load_profile()["max_week_span_days"]
+        if d2 < d1 or (d2 - d1).days > max_span:
+            raise ServiceError(f"A week runs from its start date to at most {max_span} days later.", 400)
+        label = f"{d1.day}.{d1.month}.{d1:%y} to {d2.day}.{d2.month}.{d2:%y}"
+        with self.lock:
+            conn = self.conn()
+            try:
+                w = conn.execute("SELECT * FROM workbooks WHERE id=?", (wid,)).fetchone()
+                if w is None:
+                    raise ServiceError("Unknown workbook.", 404)
+                if w["status"] == "error":
+                    raise ServiceError("This workbook failed validation and is read-only until it can be read again.", 409)
+                if conn.execute("SELECT 1 FROM pending_edits WHERE workbook_id=?", (wid,)).fetchone():
+                    raise ServiceError("Some edits are still waiting for Excel to release the file. Wait until they are written, then add the week.", 409)
+                sug = self.suggest_week(wid)
+                if sug["last_is_empty"]:
+                    raise ServiceError(f"Week {sug['last_seq']} ({sug['last_label'].strip()}) is still empty. Fill it in before adding another week.", 409)
+                if sug["last_end"] and d1.isoformat() <= sug["last_end"]:
+                    raise ServiceError(f"The new week must start after the last week ends ({sug['last_end']}).", 400)
+                keep = db.get_settings(conn)["backup_keep"]
+                try:
+                    info = writer.append_week(
+                        w["path"], w["sheet_name"], label, w["sha256"],
+                        backup_cb=lambda: backup.create_backup(conn, wid, self.backup_dir, f"before adding week {label}", keep),
+                        discard_backup_cb=lambda rec: backup.discard_backup(conn, rec))
+                except writer.StaleWorkbook:
+                    try:
+                        db.import_workbook(conn, wid, source="external", force=True)
+                    except Exception:
+                        pass
+                    raise ServiceError("The workbook was changed in Excel, so the data was refreshed and no week was added. Try again.", 409)
+                except writer.WorkbookLocked:
+                    raise ServiceError("Excel has this workbook open, so a new week cannot be added right now. "
+                                       "Save and close it in Excel (or wait a moment), then try again.", 409)
+                except (writer.ReadOnlyWorkbook, writer.UnsupportedEdit) as exc:
+                    raise ServiceError(str(exc), 409)
+                except writer.WriterError as exc:
+                    raise ServiceError(str(exc), 500)
+                db.import_workbook(conn, wid, source="self", force=True)
+                sec = conn.execute("SELECT id, seq FROM sections WHERE workbook_id=? ORDER BY seq DESC LIMIT 1", (wid,)).fetchone()
+                self._history(conn, wid, f"week {sec['seq']}", None, label, "week added",
+                              f"copied from week {info['copied_from_week']}; rows {info['first_row']}-{info['last_row']}",
+                              (info.get("backup") or {}).get("id"))
+                return {"section_id": sec["id"], "seq": sec["seq"], "label": label, "first_row": info["first_row"],
+                        "last_row": info["last_row"], "formulas_created": info["formulas_created"]}
             finally:
                 conn.close()
 
