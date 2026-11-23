@@ -1,0 +1,20 @@
+{
+  "name": "weekly-production-v1",
+  "sheet": null,
+  "label_col": "B",
+  "first_employee_col": "C",
+  "max_week_span_days": 8,
+  "alias_max_distance": 2,
+  "labels": {
+    "date": ["date"],
+    "ob": ["ob"],
+    "total": ["total"],
+    "cb": ["cb"],
+    "prodn": ["prodn"],
+    "wages": ["wages"],
+    "pc": ["pc"],
+    "waste": ["waste"],
+    "days": ["days"],
+    "avg_pro": ["avg pro"]
+  }
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Textile Mill Production Manager</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="side">
+  <div class="brand"><strong>Textile Mill</strong><span>Production Manager</span></div>
+  <nav id="nav"></nav>
+  <div class="side-foot" id="ver"></div>
+</aside>
+<div id="shell">
+  <header id="top">
+    <label class="pick">Workbook <select id="wbSel"></select></label>
+    <div id="pill" class="pill">No workbook</div>
+    <span id="last" class="muted"></span>
+    <button id="refresh" class="btn">Refresh</button>
+  </header>
+  <main id="main"></main>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
