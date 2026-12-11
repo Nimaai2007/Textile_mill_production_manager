@@ -64,32 +64,59 @@ Status values: Connected, Syncing, Updated, Pending, Warning, Error.
 
 ## The Weeks tab (everything day-to-day happens here)
 
-Overview, Analytics, the separate Entries page and the separate Employees page are gone; their useful parts live in
-the **Weeks** tab, which has three modes:
+The Weeks tab has three modes (**Week sheet**, **Find & Export**, **Employees**) and a row of **year sheet** tabs.
 
-* **Week sheet** (default): each week laid out exactly as in Excel (employees in that week's own column order).
-  Every white cell is a real input: OB, entries, `pc`, `waste`, CB and Days. Type, **Tab** to move right,
-  **Enter**/arrow keys to move down, **Esc** to undo a cell. Changes are *staged* (amber) and the totals,
-  PRODN, wages and averages **recalculate live** (blue) as you type; nothing touches Excel until you press
-  **Save to Excel**, which writes all staged cells as one verified, backed-up operation.
-  * **Add Entry** (button under the week list): appends a new, empty week to the Excel file *below the last week*,
-    exactly like the weeks already there: the dates above it, the same employee columns, rows, borders, number
-    formats, row heights and formulas, all copied from the latest week. You pick the dates (default: the 7 days after
-    the last week). Then type the entries and press **Save to Excel**. Nothing existing is moved. The workbook is
-    backed up first, and a second new week is refused while the latest one is still empty.
-  * Click an employee's column header to open their history. A week with a wrong date label shows a banner where
-    you can correct how the app reads it (the Excel file is not changed).
-* **Find & Export**: filter builder (date range, week numbers, employees, cell type, value range, Excel row range,
-  text), live SUM / AVERAGE / MIN / MAX / COUNT / MEDIAN, and the three exports. Click any result to jump to
-  that cell in the week sheet. Wages and Days ranges: choose cell type = wages/days plus a value range.
-* **Employees**: list, weekly history chart and the alias confirmation (`Asseena` / `aseena`).
+**Week sheet** shows each week as it appears in Excel. Every white cell is a real input (OB, entries, PC, waste, CB,
+Days): type, **Tab** moves right, **Enter** moves down, **Esc** undoes a cell. Changes are *staged* (amber) and the
+totals recalculate live (blue) as you type; nothing touches Excel until you press **Save to Excel**, which writes
+everything as one verified, backed-up operation.
+
+* **Yarn count & rate** card: two linked boxes, *Count* (e.g. `30 S`) and *Rate / unit*. The rate drives the wages
+  (Wages = PRODN x rate). Choosing a count you used before fills in the rate it had. In Excel these live in the
+  week's label row (Count in column E, as your sheet already does for `30 S`, Rate in G with its label in F). The
+  first time you save a rate for a week whose wages formulas still contain a fixed number (like `x9`), those
+  formulas are re-pointed at the Rate cell; after that, changing the rate is just a value change.
+* **This week** card: Production, Waste, **Waste %**, Wages, Days, updating live.
+  Waste % = Waste / Production x 100, the same formula as your sheet's own waste-percentage cell.
+* **Employees** are the column headers. In the **latest week of a sheet**: click a name to rename it (in all weeks,
+  which keeps their history together, or this week only), **x** removes the column (with a confirmation that says how
+  many entered values go with it), **+** adds a new column. Adding checks the name: an exact duplicate is refused,
+  and a near match (for example `Leelaa` when `Leela` exists) asks whether it is the same person. Earlier weeks keep
+  their own roster, and new weeks copy the current one.
+* **Add Entry** (under the week list) appends a new, empty week below the last week of the sheet, exactly like the
+  weeks already there (dates above it, same employee columns, rows, borders, number formats, row heights and
+  formulas), with the previous week's count and rate already linked. A second new week is refused while the latest
+  one is still empty.
+* **Year sheets**: *+ New year* creates a new sheet in the same workbook (named e.g. `2027`) with the same sheet
+  settings and employees as the latest week, starting with one empty week. Your existing sheet and all its entries
+  are not changed or renamed. Every sheet gets its own week list; Add Entry and edits apply to the selected sheet.
+* A week with a wrong date label shows a banner where you can correct how the app reads it (the Excel file is not
+  changed).
+
+**Not shown anywhere:** the weekly wage total that includes a fixed amount, and the ratio cell next to PRODN. They
+stay in your old weeks inside Excel (the app never deletes them) but are hidden in the app, left out of every total
+and export, and not copied into new weeks.
+
+**Find & Export** shows a **weeks x employees** table, laid out like a worksheet: one row per week, one column per
+employee (their PRODN for that week), then the footer rows **TOTAL PRODN**, **TOTAL Waste**, **TOTAL Wages**,
+**Days** and **Avg pro**, and an *All employees* column on the right with `SUM(TOT PRODN)`, `SUM(TOT WASTE)` (and the
+waste percentage) and the wages sum. **Days = the number of weeks the employee is in x 7**, and **Avg pro = TOTAL PRODN /
+Days**. An employee who was not in a week (for example before they joined) has a hatched empty cell and that week does
+not count toward their Days. Click a week to open it in the week sheet.
+
+Filters: **Sheet** (defaults to the sheet you are looking at, so week numbers are unambiguous), **Week numbers**,
+**From / To date** (weeks that overlap the range) and **Employees**; they combine with AND. Week numbers accept
+`5-55`, `1-5, 9`, `5 to 55`, `55-5` (order does not matter) separated by commas, semicolons or spaces, are counted
+within each sheet, and are validated: anything else (`abc`, `5-`, `0`) shows an error next to the box instead of
+being ignored, and week numbers that do not exist (for example `50-60` in a 54-week sheet) are listed in a notice.
+The three exports follow the same filters; **Export filtered data** puts this same weeks x employees table first,
+followed by the detailed cell list. **Employees**: list, weekly history chart, alias confirmation (`Asseena` / `aseena`).
 
 Other tabs: **Workbooks** (add, refresh, parse report, history, compare, backup, remove registration) and
 **Settings & Backups** (restore, database backup, exports, folders).
 
-Exports always create new files and never overwrite one: **Filtered data** (flat Entries sheet, Summary, Filters),
-**Summary report**, **Complete workbook** (byte-for-byte copy, verified by SHA-256). The filtered export does not
-reproduce the original weekly layout; use the complete workbook for that.
+Exports always create new files and never overwrite one: **Filtered data**, **Summary report** (per employee and
+per week, including waste and waste %), **Complete workbook** (byte-for-byte copy, verified by SHA-256).
 
 ## What "same format in Excel" means here
 
@@ -116,6 +143,21 @@ full"), insert a row inside the entries in Excel, which also extends that week's
 the next save. In the reference workbook weeks 12, 15, 16, 40 and 43 are currently completely full; the recent
 weeks have 2 to 6 free rows.
 
+## How the structural changes are made
+
+Employee columns, rates, new weeks and new sheets are made by patching the workbook's XML, never by rebuilding the
+file, and each one is verified before the original is replaced (and backed up first): every other package part is
+byte-identical, every untouched cell keeps its value, formula and style, all formulas are re-evaluated and must match
+their cached values, and the result must re-parse to exactly the structure expected. Adding or removing an employee
+column re-points that one week's formulas only (`SUM(C:G)` becomes `SUM(C:H)` and so on); it is refused if the week's
+formulas refer to other weeks or other parts of the sheet refer to it. Weeks 19 and 21-26 of the reference workbook
+contain such cross-week formulas, which is why roster changes are limited to the latest week.
+
+Adding formulas or columns makes Excel's internal calculation index (`calcChain.xml`) stale, so it is removed
+(Excel rebuilds it silently and recalculates on open; it may ask to save when you close). **None of this has been
+opened in Excel itself**: after your first Add Entry, employee change or new sheet, open the file in Excel and look it
+over. Every change is preceded by a backup in `data/backups`.
+
 ## Export folder
 
 Settings -> *Export folder* must be a **folder**, not a file (for example `C:\\Users\\you\\Documents\\Exports`), or left
@@ -131,10 +173,11 @@ count toward the start month.
 
 ## Tests
 
-`pip install -r requirements-dev.txt` then `python -m pytest`. `tests/ui_smoke.js` is an optional browser-level check (see its header). 103 tests cover: parser golden counts on the reference
+`pip install -r requirements-dev.txt` then `python -m pytest`. `tests/ui_smoke.js` is an optional browser-level check (see its header). 200+ tests cover: parser golden counts on the reference
 workbook, formula parity for all 1,640 formulas, write-back fidelity (byte-identical parts, styles, formulas,
 dimensions), refusals, rollback on failed verification, locked-file queueing, Excel-wins conflicts, sync debounce and
-own-write suppression, start-up reconcile, backups and restore, exports and the API. A guard test fails if the
+own-write suppression, start-up reconcile, backups and restore, exports and the API, plus (v1.3) employee columns (add / remove / rename, similar names, formula re-pointing),
+count and rate linking, year sheets, hidden cells and waste percent. A guard test fails if the
 reference workbook in `tests/fixtures` is ever modified. Tests only use temporary copies.
 
 ## What differs from the original plan (and what is not included)
@@ -149,7 +192,7 @@ reference workbook in `tests/fixtures` is ever modified. Tests only use temporar
 * This was developed and tested on Linux with the real workbook. It has **not** been run on Windows with Excel
   holding the file open; the locked-file path is covered by a simulated lock. Try it on a copy first.
 
-## Upgrading from 1.0.0 or 1.1.0
+## Upgrading from 1.0.0 - 1.2.0
 
 Replace the program folder with the new one but **keep your `data` folder** (or pass `--data-dir`). The database is
 upgraded automatically and every workbook is re-read once on first start. Your Excel files are not touched by the

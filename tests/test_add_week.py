@@ -33,7 +33,10 @@ def test_new_week_is_an_exact_structural_copy_of_the_latest_week_and_empty(wb_pa
     assert [(c, h) for c, h, _n in new.columns] == [(c, h) for c, h, _n in tmpl.columns]        # same employees, same order
     assert not [c for c in new.cells if c.employee_norm and c.kind in ("ob", "entry", "pc", "waste", "cb", "days") and (c.value_num is not None or c.value_text)]
     assert not [c for c in new.cells if c.kind == "note"]                                          # week-specific notes are not copied
-    assert after.report["formulas"] == before.report["formulas"] + info["formulas_created"] == 1672
+    aux_formulas = [c for c in tmpl.cells if c.kind == "aux" and c.formula]
+    assert aux_formulas and not [c for c in new.cells if c.kind == "aux" and c.formula]          # the struck-out cells are not copied
+    assert after.report["formulas"] == before.report["formulas"] + info["formulas_created"]
+    assert info["formulas_created"] == len([c for c in tmpl.cells if c.formula]) - len(aux_formulas)
     assert info["copied_from_week"] == 54 and info["unsupported_formulas"] == 0
 
 
@@ -44,10 +47,10 @@ def test_new_week_formulas_point_at_the_new_rows_not_the_old_ones(wb_path):
     d = new.label_row - tmpl.label_row
     f_t = {(c.row, c.col): c.formula for c in tmpl.cells if c.formula}
     f_n = {(c.row, c.col): c.formula for c in new.cells if c.formula}
-    assert len(f_t) == len(f_n) == 32
+    assert len(f_n) == len(f_t) - 2
     total_t = next(c for c in tmpl.cells if c.kind == "total" and c.col == "C")
     total_n = next(c for c in new.cells if c.kind == "total" and c.col == "C")
-    lo, hi = map(int, re.findall(r"(\d+)", total_t.formula)[0::2][:2]) if False else map(int, re.search(r"SUM\(C(\d+):C(\d+)\)", total_t.formula).groups())
+    lo, hi = map(int, re.search(r"SUM\(C(\d+):C(\d+)\)", total_t.formula).groups())
     assert total_n.formula == f"=SUM(C{lo + d}:C{hi + d})"
 
 
@@ -164,7 +167,7 @@ def test_suggestion_is_the_seven_days_after_the_latest_week(registered):
 def test_add_week_end_to_end(registered):
     svc, wid, path = registered
     r = svc.add_week(wid, "2026-11-14", "2026-11-20")
-    assert r["seq"] == 55 and r["label"] == LABEL and r["formulas_created"] == 32
+    assert r["seq"] == 55 and r["label"] == LABEL and r["formulas_created"] == 30
     assert parse_workbook(path).sections[-1].label_raw == LABEL
     c = svc.conn()
     assert c.execute("SELECT COUNT(*) FROM sections").fetchone()[0] == 55

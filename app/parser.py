@@ -17,7 +17,7 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 
 from .config import INPUT_KINDS, PROFILE_PATH
 
-PARSER_VERSION = 2  # bump when the stored snapshot shape changes; forces a re-import on upgrade
+PARSER_VERSION = 3  # bump when the stored snapshot shape changes; forces a re-import on upgrade
 WEEK_RE = re.compile(
     r"^\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})\s*(?:to|-)\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})\s*$", re.I)
 DATE_RE = re.compile(r"^\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})\s*$")
@@ -87,14 +87,23 @@ class PSection:
     columns: list = field(default_factory=list)   # (col_letter, header_raw, norm)
     rows: list = field(default_factory=list)      # (row, kind, label_raw, entry_index, entry_date)
     cells: list = field(default_factory=list)
+    sheet: str = ""
+    count_text: str | None = None      # yarn count written in the week's label row (e.g. '30 S')
+    rate_cell: str | None = None       # cell holding the rate per unit, when the week has one
+    rate_value: float | None = None
+    rate_linked: bool = False          # wages formulas read the rate cell
+    rate_embedded: float | None = None  # constant written inside the wages formulas (not yet linked)
+    wages_row: int | None = None
+    prodn_row: int | None = None
 
 
 @dataclass
 class ParseResult:
     path: str
-    sheet_name: str
+    sheet_name: str       # first sheet that holds weeks
     sections: list
     report: dict
+    sheets: list = field(default_factory=list)   # names of every sheet that holds weeks
 
 
 def load_eval_cells(path, sheet_name=None):
@@ -116,20 +125,48 @@ def load_eval_cells(path, sheet_name=None):
     return cells
 
 
-def parse_workbook(path, profile=None) -> ParseResult:
-    prof = profile or load_profile()
-    wf = load_workbook(path)
-    wv = load_workbook(path, data_only=True)
-    ws = wf[prof["sheet"]] if prof.get("sheet") else wf.worksheets[0]
-    wsv = wv[ws.title]
+def _extra_kind(row_kind, seen):
+    """Kind of a cell right of the employee columns. The weekly wage total (with its fixed amount) and the
+    ratio cell are not used anywhere in the app ('aux'); the waste row's second cell is the waste percentage."""
+    if seen == 0:
+        return "aux" if row_kind == "wages" else "summary"
+    if seen == 1 and row_kind == "waste":
+        return "waste_pct"
+    return "aux"
+
+
+def _detect_rate(ws, sec, prof):
+    """Yarn count and rate per unit live in the week's label row (count in E, 'Rate' label in F, value in G)."""
+    cc = column_index_from_string(prof.get("count_col", "E"))
+    lc = column_index_from_string(prof.get("rate_label_col", "F"))
+    rc = column_index_from_string(prof.get("rate_col", "G"))
+    cnt = ws.cell(sec.label_row, cc).value
+    sec.count_text = (str(cnt).strip() or None) if cnt is not None else None
+    rl, rv = ws.cell(sec.label_row, lc).value, ws.cell(sec.label_row, rc).value
+    if isinstance(rl, str) and rl.strip().lower().startswith("rate"):
+        sec.rate_cell = f"{get_column_letter(rc)}{sec.label_row}"
+        sec.rate_value = float(rv) if _is_num(rv) else None
+    sec.wages_row = next((r for (r, k, *_x) in sec.rows if k == "wages"), None)
+    sec.prodn_row = next((r for (r, k, *_x) in sec.rows if k == "prodn"), None)
+    forms = [c.formula for c in sec.cells if c.kind == "wages" and c.employee_norm and c.formula]
+    if forms:
+        if sec.rate_cell and all(re.search(rf"\*\$?{get_column_letter(rc)}\$?{sec.label_row}$", f) for f in forms):
+            sec.rate_linked = True
+        else:
+            rates = {m.group(1) for f in forms for m in [re.match(r"^=\(?[A-Z]+\d+\)?\*(\d+(?:\.\d+)?)$", f)] if m}
+            if len(rates) == 1 and all(re.match(r"^=\(?[A-Z]+\d+\)?\*\d+(?:\.\d+)?$", f) for f in forms):
+                sec.rate_embedded = float(next(iter(rates)))
+
+
+def _parse_sheet(ws, wsv, prof, ctx):
     max_row, max_col = ws.max_row, ws.max_column
     label_col = column_index_from_string(prof["label_col"])
     first_emp = column_index_from_string(prof["first_employee_col"])
     label_map = {syn.casefold(): key for key, syns in prof["labels"].items() for syn in syns}
-    warnings = []
+    warnings = ctx["warnings"]
 
     def warn(code, msg, row=None):
-        warnings.append({"code": code, "message": msg, "row": row})
+        warnings.append({"code": code, "message": msg, "row": row, "sheet": ws.title})
 
     def raw_label(r):
         v = ws.cell(r, label_col).value
@@ -139,7 +176,7 @@ def parse_workbook(path, profile=None) -> ParseResult:
         return label_map.get(" ".join(raw_label(r).split()).casefold())
 
     week_rows = [r for r in range(1, max_row + 1) if WEEK_RE.match(raw_label(r))]
-    sections, raw_names = [], defaultdict(Counter)
+    sections, raw_names = [], ctx["raw_names"]
     for i, wr in enumerate(week_rows):
         end = (week_rows[i + 1] - 1) if i + 1 < len(week_rows) else max_row
         header = next((r for r in range(wr + 1, end + 1) if key_of(r) == "date"), None)
@@ -147,7 +184,7 @@ def parse_workbook(path, profile=None) -> ParseResult:
             warn("no_header", f"Week label at row {wr} has no 'Date' header row; section skipped.", wr)
             continue
         sec = PSection(seq=len(sections) + 1, label_raw=raw_label(wr), label_row=wr,
-                       header_row=header, first_row=wr, last_row=end)
+                       header_row=header, first_row=wr, last_row=end, sheet=ws.title)
         m = WEEK_RE.match(sec.label_raw)
         d1, d2 = _mk_date(*m.groups()[:3]), _mk_date(*m.groups()[3:])
         if d1 is None or d2 is None:
@@ -181,7 +218,7 @@ def parse_workbook(path, profile=None) -> ParseResult:
             prev = sec
 
     emp_cols = lambda sec: {c: (raw, n) for c, raw, n in sec.columns}
-    kind_rows, numeric_entry_rows, dated_rows = Counter(), 0, 0
+    kind_rows = ctx["kind_rows"]
     for sec in sections:
         ecols = emp_cols(sec)
         # find the TOTAL row and the row range it sums
@@ -233,7 +270,7 @@ def parse_workbook(path, profile=None) -> ParseResult:
             if kind != "other":
                 kind_rows[kind] += 1
             if entry_date:
-                dated_rows += 1
+                ctx["dated_rows"] += 1
             sec.rows.append((r, kind, raw.strip(), idx, entry_date))
             if key:
                 last_key = key
@@ -261,22 +298,41 @@ def parse_workbook(path, profile=None) -> ParseResult:
                     elif cv is not None:
                         pc.value_text = str(cv)
                     if not is_emp:
-                        pc.kind = "summary" if summary_seen == 0 else "ratio"
+                        pc.kind = _extra_kind(kind, summary_seen)
                         summary_seen += 1
                 elif _is_num(v):
                     pc.value_num = float(v)
                     if not is_emp:
-                        pc.kind = "summary" if summary_seen == 0 else "ratio"
+                        pc.kind = _extra_kind(kind, summary_seen)
                         summary_seen += 1
                 elif isinstance(v, str):
                     pc.value_text = v.strip()
                     pc.kind = "note"
                 sec.cells.append(pc)
         if total_row:
-            numeric_entry_rows += sum(
+            ctx["numeric_entry_rows"] += sum(
                 1 for r in range(sec.header_row + 1, total_row)
                 if any(_is_num(ws.cell(r, int(column_index_from_string(c))).value) for c in ecols))
+        _detect_rate(ws, sec, prof)
+    return sections
 
+
+def parse_workbook(path, profile=None) -> ParseResult:
+    prof = profile or load_profile()
+    wf = load_workbook(path)
+    wv = load_workbook(path, data_only=True)
+    ctx = {"warnings": [], "raw_names": defaultdict(Counter), "kind_rows": Counter(), "numeric_entry_rows": 0, "dated_rows": 0}
+    sections, week_sheets = [], []
+    for name in wf.sheetnames:
+        if prof.get("sheet") and name != prof["sheet"]:
+            continue
+        secs = _parse_sheet(wf[name], wv[name], prof, ctx)
+        if secs:
+            sections += secs
+            week_sheets.append(name)
+    warnings, raw_names, kind_rows = ctx["warnings"], ctx["raw_names"], ctx["kind_rows"]
+    numeric_entry_rows, dated_rows = ctx["numeric_entry_rows"], ctx["dated_rows"]
+    first_sheet = week_sheets[0] if week_sheets else wf.sheetnames[0]
     # ---- report ----
     cell_kinds, n_formulas, n_errors = Counter(), 0, 0
     for sec in sections:
@@ -297,6 +353,8 @@ def parse_workbook(path, profile=None) -> ParseResult:
                                     "raw_variants": {n: dict(raw_names[n]) for n in (alias, canon)}})
     cb_ob = []
     for a, b in zip(sections, sections[1:]):
+        if a.sheet != b.sheet:
+            continue
         cbs = {pc.employee_norm: pc.value_num for pc in a.cells if pc.kind == "cb" and pc.value_num is not None}
         for pc in b.cells:
             if pc.kind == "ob" and pc.value_num is not None and pc.employee_norm in cbs:
@@ -304,7 +362,8 @@ def parse_workbook(path, profile=None) -> ParseResult:
                 if d:
                     cb_ob.append({"from_week": a.seq, "to_week": b.seq, "employee": pc.employee_norm, "diff": d})
     report = {
-        "sheet": ws.title, "sections": len(sections),
+        "sheet": first_sheet, "sheets": [{"name": n, "weeks": sum(1 for x in sections if x.sheet == n)} for n in week_sheets],
+        "sections": len(sections),
         "row_kinds": dict(kind_rows), "cell_kinds": dict(cell_kinds),
         "formulas": n_formulas, "cached_error_cells": n_errors,
         "numeric_entry_rows": numeric_entry_rows, "rows_with_own_date": dated_rows,
@@ -316,12 +375,11 @@ def parse_workbook(path, profile=None) -> ParseResult:
         "unconfirmed_questions": [
             "Meaning of the 'pc' row (it feeds TOTAL).", "Meaning of 'waste' and its percentage cell.",
             "Meaning of Days, Avg pro and the unlabelled Wages / Days row.",
-            "Meaning of the fixed amounts added to the weekly wage total and the ratio cell.",
             "Why the wage rate is 7 instead of 9 in some weeks.",
             "Whether weeks that cross a month count toward the start month (default: start month).",
         ],
     }
-    return ParseResult(path=str(path), sheet_name=ws.title, sections=sections, report=report)
+    return ParseResult(path=str(path), sheet_name=first_sheet, sections=sections, report=report, sheets=week_sheets)
 
 
 if __name__ == "__main__":

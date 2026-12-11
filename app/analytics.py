@@ -25,6 +25,7 @@ def _cond(f, kinds=None, employee=True):
     f = f or {}
     where, params = [], []
     _in("s.workbook_id", f.get("workbook_ids"), where, params)
+    _in("s.sheet", f.get("sheets"), where, params)
     _in("s.seq", f.get("seqs"), where, params)
     _in("s.id", f.get("section_ids"), where, params)
     if f.get("date_from"):
@@ -61,10 +62,11 @@ BASE = ("FROM cells c JOIN sections s ON s.id=c.section_id JOIN workbooks w ON w
 def query_entries(conn, f, limit=2000, offset=0):
     where, params = _cond(f)
     where.append("(c.value_num IS NOT NULL OR c.value_text IS NOT NULL OR c.cached_error IS NOT NULL)")
+    where.append("c.kind != 'aux'")
     w = " WHERE " + " AND ".join(where)
     total = conn.execute(f"SELECT COUNT(*) {BASE}{w}", params).fetchone()[0]
     rows = conn.execute(
-        f"SELECT w.id AS workbook_id, s.id AS section_id, w.display_name AS workbook, s.seq AS week_no, s.label_raw AS week_label,"
+        f"SELECT w.id AS workbook_id, s.id AS section_id, s.sheet AS sheet, w.display_name AS workbook, s.seq AS week_no, s.label_raw AS week_label,"
         f" s.week_start, s.week_end, e.display_name AS employee, c.employee_id, c.kind, c.row_label, c.entry_index,"
         f" c.entry_date, c.value_num, c.value_text, c.cached_error, c.formula, c.row, c.col"
         f" {BASE}{w} ORDER BY w.id, s.seq, c.row, c.col LIMIT ? OFFSET ?", params + [limit, offset]).fetchall()
@@ -89,7 +91,6 @@ def overview(conn, f):
 
     prod = agg("c.kind='prodn'")
     wages = agg("c.kind='wages'")
-    wage_total = agg("c.kind='summary' AND lower(c.row_label)='wages'")
     days = agg("c.kind='days'")
     where, params = _cond(_seclevel(f), kinds=None, employee=False)
     where = [x for x in where if "c.kind" not in x]
@@ -101,7 +102,6 @@ def overview(conn, f):
         f"SELECT s.id, s.workbook_id, s.seq, s.label_raw, s.week_start, s.week_end,"
         f" SUM(CASE WHEN c.kind='prodn' THEN c.value_num END) AS production,"
         f" SUM(CASE WHEN c.kind='wages' THEN c.value_num END) AS employee_wages,"
-        f" MAX(CASE WHEN c.kind='summary' AND lower(c.row_label)='wages' THEN c.value_num END) AS wage_total,"
         f" SUM(CASE WHEN c.kind='days' THEN c.value_num END) AS days"
         f" {BASE} WHERE " + " AND ".join(where or ["1=1"]) + " GROUP BY s.id ORDER BY s.workbook_id, s.seq", params).fetchall()
     weekly = [dict(r) for r in weekly]
@@ -121,7 +121,7 @@ def overview(conn, f):
                            (" AND s.workbook_id IN (%s)" % ",".join("?" * len(f["workbook_ids"])) if f.get("workbook_ids") else ""),
                            f.get("workbook_ids") or []).fetchone()[0]
     return {
-        "cards": {"total_production": prod, "total_employee_wages": wages, "weekly_wage_total_as_in_excel": wage_total,
+        "cards": {"total_production": prod, "total_employee_wages": wages,
                   "weeks": len(weeks_with_prod),
                   "average_weekly_production": (prod / len(weeks_with_prod)) if prod is not None and weeks_with_prod else None,
                   "working_days": days, "active_employees": emp_n, "records": rec_n},
@@ -132,12 +132,27 @@ def overview(conn, f):
     }
 
 
-def weeks_list(conn, workbook_id):
-    return [dict(r) for r in conn.execute(
-        "SELECT s.id, s.seq, s.label_raw, s.week_start, s.week_end, s.date_status, s.date_note,"
-        " SUM(CASE WHEN c.kind='prodn' THEN c.value_num END) AS production"
-        " FROM sections s LEFT JOIN cells c ON c.section_id=s.id AND c.kind='prodn'"
-        " WHERE s.workbook_id=? GROUP BY s.id ORDER BY s.seq", (workbook_id,))]
+def weeks_list(conn, workbook_id, sheet=None):
+    q = ("SELECT s.id, s.seq, s.sheet, s.label_raw, s.week_start, s.week_end, s.date_status, s.date_note,"
+         " s.count_text, s.rate_value, s.rate_linked, s.rate_embedded,"
+         " SUM(CASE WHEN c.kind='prodn' THEN c.value_num END) AS production"
+         " FROM sections s LEFT JOIN cells c ON c.section_id=s.id AND c.kind='prodn' WHERE s.workbook_id=?")
+    params = [workbook_id]
+    if sheet:
+        q += " AND s.sheet=?"
+        params.append(sheet)
+    return [dict(r) for r in conn.execute(q + " GROUP BY s.id ORDER BY s.sheet, s.seq", params)]
+
+
+def sheets_list(conn, workbook_id):
+    """The workbook's year sheets (every sheet that holds weeks), in workbook order."""
+    out = []
+    for r in conn.execute("SELECT sheet, COUNT(*) AS weeks, MAX(seq) AS last_seq FROM sections WHERE workbook_id=? "
+                          "GROUP BY sheet ORDER BY MIN(id)", (workbook_id,)):
+        last = conn.execute("SELECT label_raw, week_end FROM sections WHERE workbook_id=? AND sheet=? ORDER BY seq DESC LIMIT 1",
+                            (workbook_id, r["sheet"])).fetchone()
+        out.append({"name": r["sheet"], "weeks": r["weeks"], "last_label": last["label_raw"], "last_end": last["week_end"]})
+    return out
 
 
 def week_grid(conn, section_id):
@@ -150,7 +165,7 @@ def week_grid(conn, section_id):
     emp_cols = {c["col"] for c in cols}
     cells = defaultdict(dict)
     extra_cols = set()
-    for r in conn.execute("SELECT * FROM cells WHERE section_id=?", (section_id,)):
+    for r in conn.execute("SELECT * FROM cells WHERE section_id=? AND kind != 'aux'", (section_id,)):
         cells[r["row"]][r["col"]] = r
         if r["col"] not in emp_cols:
             extra_cols.add(r["col"])
@@ -167,7 +182,11 @@ def week_grid(conn, section_id):
             out["cells"][col] = {"v": c["value_num"], "t": c["value_text"], "err": c["cached_error"],
                                  "f": c["formula"], "kind": c["kind"], "editable": editable}
         rows.append(out)
-    return {"section": dict(s), "columns": cols, "extra_columns": extra, "rows": rows}
+    last_seq = conn.execute("SELECT MAX(seq) FROM sections WHERE workbook_id=? AND sheet=?", (s["workbook_id"], s["sheet"])).fetchone()[0]
+    rate = s["rate_value"] if s["rate_linked"] else s["rate_embedded"]
+    return {"section": dict(s), "columns": cols, "extra_columns": extra, "rows": rows, "is_latest": s["seq"] == last_seq,
+            "rate": {"count": s["count_text"], "value": rate, "linked": bool(s["rate_linked"]),
+                     "editable": bool(s["rate_linked"] or s["rate_embedded"] is not None or s["rate_cell"])}}
 
 
 def summary(conn, f):
@@ -186,14 +205,19 @@ def summary(conn, f):
     wk_where, wk_params = _cond(f, kinds=None)
     wk_where = [x for x in wk_where if "c.kind" not in x]
     wk = conn.execute(
-        f"SELECT w.display_name AS workbook, s.seq AS week_no, s.label_raw AS week_label, s.week_start, s.week_end,"
+        f"SELECT w.display_name AS workbook, s.sheet AS sheet, s.seq AS week_no, s.label_raw AS week_label, s.week_start, s.week_end,"
         f" SUM(CASE WHEN c.kind='prodn' THEN c.value_num END) AS production,"
         f" SUM(CASE WHEN c.kind='wages' THEN c.value_num END) AS employee_wages,"
-        f" MAX(CASE WHEN c.kind='summary' AND lower(c.row_label)='wages' THEN c.value_num END) AS wage_total_as_in_excel,"
+        f" SUM(CASE WHEN c.kind='waste' THEN c.value_num END) AS waste,"
         f" SUM(CASE WHEN c.kind='days' THEN c.value_num END) AS days {BASE}"
         f"{' WHERE ' + ' AND '.join(wk_where) if wk_where else ''} GROUP BY s.id ORDER BY w.id, s.seq", wk_params).fetchall()
     tot = {k: sum((r[k] or 0) for r in emp) for k in ("production", "wages", "days")}
-    return {"employees": emp, "weeks": [dict(r) for r in wk], "totals": tot,
+    weeks = []
+    for r in wk:
+        d = dict(r)
+        d["waste_pct"] = (d["waste"] / d["production"] * 100) if d["waste"] and d["production"] else None   # waste / production * 100
+        weeks.append(d)
+    return {"employees": emp, "weeks": weeks, "totals": tot,
             "production_stats": stats([r["production"] for r in emp]),
             "weekly_production_stats": stats([r["production"] for r in wk])}
 
@@ -227,3 +251,69 @@ def compare_workbooks(conn, ids):
         if w:
             out.append({"workbook_id": wid, "name": w["display_name"], **o["cards"]})
     return out
+
+
+def _chunks(items, n=400):
+    for i in range(0, len(items), n):
+        yield items[i:i + n]
+
+
+def matrix(conn, f):
+    """Weeks x employees: each employee's PRODN per week, plus the footer totals (TOTAL PRODN, waste, wages,
+    Days = weeks x 7, Avg pro = TOTAL PRODN / Days) and the all-employee sums. Only week-level filters apply
+    (workbook, sheet, week numbers, dates, employees); every number is Excel's own cached result."""
+    f = f or {}
+    sf = {k: f.get(k) for k in ("workbook_ids", "sheets", "seqs", "date_from", "date_to") if f.get(k)}
+    where, params = _cond(sf, kinds=None, employee=False)
+    secs = [dict(r) for r in conn.execute(
+        "SELECT s.id, s.workbook_id, s.sheet, s.seq, s.label_raw, s.week_start, s.week_end FROM sections s"
+        + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY s.id", params)]
+    ids = [s["id"] for s in secs]
+    roster, vals = {}, {}
+    for chunk in _chunks(ids):
+        ph = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"SELECT sc.section_id, sc.employee_id, e.display_name FROM section_columns sc JOIN employees e ON e.id=sc.employee_id "
+                f"WHERE sc.section_id IN ({ph}) ORDER BY sc.section_id, length(sc.col), sc.col", chunk):
+            roster.setdefault(r["section_id"], []).append((r["employee_id"], r["display_name"]))
+        for r in conn.execute(
+                f"SELECT section_id, employee_id, kind, SUM(value_num) AS v FROM cells WHERE section_id IN ({ph}) "
+                f"AND employee_id IS NOT NULL AND kind IN ('prodn','wages','waste') GROUP BY section_id, employee_id, kind", chunk):
+            vals[(r["section_id"], r["employee_id"], r["kind"])] = r["v"]
+    order, names = [], {}
+    for sid in ([ids[-1]] if ids else []) + ids:                    # the latest week's column order first, then anyone else
+        for eid, nm in roster.get(sid, []):
+            if eid not in names:
+                names[eid] = nm
+                order.append(eid)
+    wanted = set(f.get("employee_ids") or [])
+    if wanted:
+        order = [e for e in order if e in wanted]
+    weeks = []
+    for s in secs:
+        present = {eid for eid, _ in roster.get(s["id"], [])}
+        row = {"section_id": s["id"], "workbook_id": s["workbook_id"], "sheet": s["sheet"], "seq": s["seq"], "label": s["label_raw"].strip(),
+               "week_start": s["week_start"], "week_end": s["week_end"], "values": {}}
+        for eid in order:
+            if eid in present:
+                row["values"][str(eid)] = {"production": vals.get((s["id"], eid, "prodn")), "wages": vals.get((s["id"], eid, "wages")),
+                                           "waste": vals.get((s["id"], eid, "waste"))}
+        row["total"] = sum((v["production"] or 0) for v in row["values"].values()) if row["values"] else None
+        weeks.append(row)
+    totals = {}
+    for eid in order:
+        cells = [w["values"][str(eid)] for w in weeks if str(eid) in w["values"]]
+        prod, wages, waste = (sum((c[k] or 0) for c in cells) for k in ("production", "wages", "waste"))
+        days = len(cells) * 7                                        # "take (no of weeks * 7)"
+        totals[str(eid)] = {"production": prod, "wages": wages, "waste": waste, "weeks": len(cells), "days": days,
+                            "avg_pro": (prod / days) if days else None}
+    all_p, all_w, all_x = (sum(t[k] for t in totals.values()) for k in ("production", "wages", "waste"))
+    # week numbers that do not exist in the sheet(s) being looked at
+    base_where, base_params = _cond({k: f.get(k) for k in ("workbook_ids", "sheets") if f.get(k)}, kinds=None, employee=False)
+    q = " WHERE " + " AND ".join(base_where) if base_where else ""
+    existing = {r[0] for r in conn.execute("SELECT DISTINCT s.seq FROM sections s" + q, base_params)}
+    max_seq = {r[0]: r[1] for r in conn.execute("SELECT s.sheet, MAX(s.seq) FROM sections s" + q + " GROUP BY s.sheet", base_params)}
+    return {"employees": [{"id": e, "name": names[e]} for e in order], "weeks": weeks, "totals": totals,
+            "all": {"production": all_p, "wages": all_w, "waste": all_x, "waste_pct": (all_x / all_p * 100) if all_p else None, "weeks": len(weeks)},
+            "missing": sorted(set(f.get("seqs") or []) - existing), "max_seq": max_seq,
+            "sheets": sorted({w["sheet"] for w in weeks}, key=lambda n: next(w["section_id"] for w in weeks if w["sheet"] == n))}

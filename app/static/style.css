@@ -134,3 +134,73 @@ tr.click{cursor:pointer}
 .modal-back{position:fixed;inset:0;background:rgba(20,20,25,.4);display:grid;place-items:center;z-index:30;padding:16px}
 .modal{background:var(--surface);border-radius:18px;padding:22px 24px;width:min(540px,100%);box-shadow:0 18px 48px rgba(0,0,0,.25)}
 .modal h2{font-size:18px;margin:0 0 8px}
+
+/* ---- Weeks workspace (v1.3) ---- */
+h3{font-size:12.5px;font-weight:600;color:var(--muted);margin:0 0 10px;letter-spacing:.01em;text-transform:uppercase}
+.small{font-size:12px}
+.wk{min-width:0}
+.tabs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:-6px 0 16px}
+.tabs-l{color:var(--muted);font-size:12.5px;margin-right:4px}
+.tab{display:inline-flex;gap:7px;align-items:baseline;border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:5px 14px;cursor:pointer}
+.tab small{color:var(--muted);font-size:11.5px}
+.tab:hover{background:var(--bg)}
+.tab.on{background:var(--ink);border-color:var(--ink);color:#fff}
+.tab.on small{color:rgba(255,255,255,.7)}
+.tab.add{border-style:dashed;color:var(--accent);background:transparent}
+.toolbar h2{display:flex;flex-direction:column;line-height:1.2;font-size:17px}
+.toolbar h2 .dates{font-weight:400;color:var(--muted);font-size:12.5px;margin-top:2px}
+.info-row{display:grid;grid-template-columns:minmax(260px,340px) 1fr;gap:12px;margin-bottom:12px}
+@media (max-width:1100px){.info-row{grid-template-columns:1fr}}
+.rate .row{flex-wrap:nowrap;align-items:end;gap:8px}
+.rate input{width:100%;min-width:0}
+.rate label{flex:1;min-width:0}
+.rate .link{padding-bottom:7px;color:var(--muted)}
+.rate p{margin:10px 0 0}
+.statgrid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+.stat .k{color:var(--muted);font-size:12px}
+.stat .v{font-size:19px;font-weight:650;letter-spacing:-.01em;font-variant-numeric:tabular-nums;margin-top:2px}
+@media (max-width:700px){.statgrid{grid-template-columns:repeat(2,1fr)}}
+.hint{color:var(--muted);font-size:12.5px;margin:10px 2px 0}
+.ledger th.emp{cursor:default;padding:4px 8px}
+.ledger th.emp:hover{color:inherit;text-decoration:none}
+.empcell{display:flex;align-items:center;justify-content:flex-end;gap:2px}
+.empname{border:0;background:none;font:inherit;font-weight:600;cursor:pointer;padding:4px 6px;border-radius:7px;color:inherit}
+.empname:hover{background:var(--accent-soft);color:var(--accent)}
+.x,.plus{border:0;cursor:pointer;line-height:1;border-radius:50%;width:22px;height:22px;display:inline-grid;place-items:center;font-size:15px}
+.x{background:none;color:var(--muted)}
+.x:hover{background:#fbe5e5;color:var(--bad)}
+.plus{background:var(--accent-soft);color:var(--accent);font-weight:700;font-size:17px}
+.plus:hover{background:var(--accent);color:#fff}
+.ledger th.addcol,.ledger td.gap{width:38px;min-width:38px;padding:0 4px;text-align:center;background:transparent}
+.ledger th.tot{min-width:78px}
+.ledger td.lab{white-space:nowrap}
+.modal.wide{width:min(680px,100%)}
+.row.end{justify-content:flex-end}
+.radios{display:flex;flex-direction:column;gap:6px;margin-top:14px}
+.radio{flex-direction:row!important;align-items:center;gap:6px!important;color:var(--ink)!important;font-size:14px!important}
+.btn.danger-solid{background:var(--bad);border-color:var(--bad)}
+.modal label{width:100%}
+.modal input[type=text]{width:100%}
+.banner button{margin-right:6px}
+
+/* ---- Find & Export: weeks x employees ---- */
+.matrix-wrap{max-height:70vh}
+table.matrix{border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}
+.matrix th,.matrix td{border-right:1px solid #cfcfd6;border-bottom:1px solid #cfcfd6;padding:6px 12px;white-space:nowrap;background:var(--surface)}
+.matrix th:first-child,.matrix td:first-child{border-left:1px solid #cfcfd6}
+.matrix thead th{position:sticky;top:0;z-index:2;background:var(--soft);border-top:2px solid var(--ink);border-bottom:2px solid var(--ink);font-weight:650;cursor:default}
+.matrix thead th:first-child{border-left:2px solid var(--ink)}
+.matrix thead th:last-child{border-right:2px solid var(--ink)}
+.matrix td.wk,.matrix th.wk{text-align:left;position:sticky;left:0;z-index:1;min-width:150px}
+.matrix thead th.wk{z-index:3}
+.matrix td.wk small{display:block;color:var(--muted);font-size:11.5px;font-weight:400}
+.matrix td.absent{background:repeating-linear-gradient(135deg,#f7f7fa,#f7f7fa 6px,#f0f0f4 6px,#f0f0f4 12px)}
+.matrix td.sum,.matrix th.sum{background:var(--soft);min-width:130px}
+.matrix td.sum small{display:block;color:var(--muted);font-size:11px;font-weight:400}
+.matrix tbody tr.click:hover td:not(.absent){background:var(--accent-soft)}
+.matrix tfoot td{font-weight:650;background:#fcfcfd;border-top:1px solid #cfcfd6}
+.matrix tfoot tr:first-child td{border-top:2px solid var(--ink)}
+.matrix tfoot tr:last-child td{border-bottom:2px solid var(--ink)}
+label.has-err input{outline:2px solid var(--bad);outline-offset:-1px}
+small.err{color:var(--bad);display:block;max-width:240px;white-space:normal}
+label small.muted{display:block;max-width:240px;white-space:normal}

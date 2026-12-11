@@ -270,7 +270,7 @@ def plan_edits(path, sheet_name, edits):
             "old_values": old_values, "unsupported_formulas": unsupported, "targets": set(norm), "inserted": inserted}
 
 
-def _write_zip(src, dest, replacements, drop=()):
+def _write_zip(src, dest, replacements, drop=(), add=None):
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dest, "w") as zout:
         for info in zin.infolist():
             if info.filename in drop:
@@ -281,6 +281,10 @@ def _write_zip(src, dest, replacements, drop=()):
             zi.compress_type = info.compress_type
             zi.external_attr = info.external_attr
             zout.writestr(zi, data)
+        for name, data in (add or {}).items():
+            zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zout.writestr(zi, data.encode("utf-8"))
 
 
 def verify(orig_path, new_path, plan, sheet_name):
@@ -441,60 +445,49 @@ def _with_full_calc(wb_xml):
     return wb_xml.replace("</workbook>", '<calcPr fullCalcOnLoad="1"/></workbook>')
 
 
-def plan_append_week(path, sheet_name, label):
-    """Plan a new, empty weekly section appended below the last one, cloned from the latest week
-    (row attributes, styles, labels and formulas), so it has exactly the same format. Nothing existing moves."""
+def _profile_cols():
+    from openpyxl.utils import get_column_letter as L
+    from .parser import load_profile
+    prof = load_profile()
+    return (column_index_from_string(prof.get("count_col", "E")), column_index_from_string(prof.get("rate_label_col", "F")),
+            column_index_from_string(prof.get("rate_col", "G")), L)
+
+
+def _clone_block(rows, orig, tmpl, label, dst_label_row, gap_src, gap_dst_start, base_cells, link_rate=True):
+    """Clone the week `tmpl` (a parser section) so that it starts at `dst_label_row` of a sheet.
+
+    Row attributes, styles, labels and formulas are copied and re-pointed at the new rows. Input cells and notes are
+    left empty. The two cells the app does not use (weekly wage total with its fixed amount, and the ratio cell) are
+    not copied. When the week prices wages with a constant inside the formulas, the new week gets visible Count and
+    Rate cells in its label row and its wages formulas read the rate cell, so the rate can be edited per week."""
     from openpyxl.formula.translate import Translator
     from .config import INPUT_KINDS
-    from .parser import parse_workbook
 
-    label = " ".join(str(label).split())
-    if not LABEL_RE.match(label):
-        raise UnsupportedEdit("The week label must look like 14.11.26 to 20.11.26.")
-    with zipfile.ZipFile(path) as zf:
-        names = zf.namelist()
-        bad = [n for n in names if n.startswith(UNSUPPORTED_PARTS)]
-        if bad:
-            raise ReadOnlyWorkbook(f"Workbook contains features that cannot be preserved safely ({bad[0]}). It is read-only.")
-        sheet_part = _sheet_part(zf, sheet_name)
-        sheet_xml = zf.read(sheet_part).decode("utf-8")
-        wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
-        ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
-        rels_xml = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8")
-    if "<sheetProtection" in sheet_xml or "<workbookProtection" in wb_xml:
-        raise ReadOnlyWorkbook("Workbook or sheet protection is enabled. It is read-only.")
-    for tag in ("<mergeCell", "<conditionalFormatting", "<dataValidation", "<tableParts"):
-        if tag in sheet_xml:
-            raise ReadOnlyWorkbook("This workbook uses merged cells, conditional formatting or validation, which a new week "
-                                   "cannot copy safely. Add the week in Excel.")
-
-    parsed = parse_workbook(path)
-    secs = parsed.sections
-    if len(secs) < 2:
-        raise UnsupportedEdit("At least two weeks are needed to copy the layout from.")
-    prev, tmpl = secs[-2], secs[-1]
-    rows = _xml_rows(sheet_xml)
+    cc, lc, rc, L = _profile_cols()
+    delta = dst_label_row - tmpl.label_row
     last_tmpl = _last_content(rows, tmpl.label_row, max(rows))
-    if last_tmpl is None:
-        raise UnsupportedEdit("Could not read the layout of the latest week.")
-    # Spacing between weeks varies in real workbooks (1 to 10 blank rows). Use the most common gap among the
-    # last 8 weeks and clone the styled spacer rows (if any) from the latest week pair that had exactly that gap.
-    pair_gaps = []
-    for a, b in zip(secs, secs[1:]):
-        lp = _last_content(rows, a.label_row, b.label_row - 1)
-        if lp is not None:
-            pair_gaps.append(list(range(lp + 1, b.label_row)))
-    size = Counter(len(g) for g in pair_gaps[-8:]).most_common(1)[0][0]
-    gap_src = next(g for g in reversed(pair_gaps) if len(g) == size)
-    xml_last = max(rows)
-    gap_start = xml_last + 1
-    new_start = xml_last + 1 + len(gap_src)
-    delta = new_start - tmpl.label_row
-
     blank = {(c.row, c.col) for c in tmpl.cells if (c.employee_norm and c.kind in INPUT_KINDS) or c.kind == "note"}
+    aux = {(c.row, c.col) for c in tmpl.cells if c.kind == "aux"}
     date_rows = {r for (r, _k, _l, _i, d) in tmpl.rows if d}
-    orig = load_eval_cells(path, sheet_name)
+    wages_cols = {c.col for c in tmpl.cells if c.kind == "wages" and c.employee_norm}
+    link = bool(link_rate and not tmpl.rate_linked and tmpl.rate_embedded is not None)
     new_formulas, new_consts, pairs = {}, {}, []
+
+    def label_extras(cells, dst):
+        """Insert the Count / Rate cells into the label row (kept in column order)."""
+        by = {}
+        for c in cells:
+            m = re.match(r'<c r="([A-Z]+)', c)
+            by[column_index_from_string(m.group(1))] = c
+        count = tmpl.count_text
+        cnt_xml = (f'<c r="{L(cc)}{dst}"><v>{count}</v></c>' if count and re.fullmatch(r"\d+(\.\d+)?", count)
+                   else f'<c r="{L(cc)}{dst}" t="inlineStr"><is><t>{escape(count)}</t></is></c>' if count else None)
+        by[cc - 1] = f'<c r="{L(cc - 1)}{dst}" t="inlineStr"><is><t>Count</t></is></c>'
+        if cnt_xml:
+            by[cc] = cnt_xml
+        by[lc] = f'<c r="{L(lc)}{dst}" t="inlineStr"><is><t>Rate / unit</t></is></c>'
+        by[rc] = f'<c r="{L(rc)}{dst}"><v>{fmt_num(tmpl.rate_embedded)}</v></c>'
+        return [by[k] for k in sorted(by)]
 
     def clone_row(src, dst, is_block):
         attrs, body = rows[src]
@@ -511,8 +504,13 @@ def plan_append_week(path, sheet_name, label):
             a_nt = re.sub(r'\st="[^"]*"', "", a)
             if is_block and src == tmpl.label_row and col == "B":
                 cells.append(f'<c r="{nc}"{a_nt} t="inlineStr"><is><t>{escape(label)}</t></is></c>')
+            elif is_block and (src, col) in aux:
+                cells.append(f'<c r="{nc}"{a_nt}/>')
             elif is_block and b and "<f" in b:
-                new_formulas[nc] = Translator(orig[coord][0], origin=coord).translate_formula(nc)
+                nf = Translator(orig[coord][0], origin=coord).translate_formula(nc)
+                if link and src == tmpl.wages_row and col in wages_cols:
+                    nf = re.sub(r"\*\d+(?:\.\d+)?$", f"*${L(rc)}{dst_label_row}", nf)
+                new_formulas[nc] = nf
                 cells.append(("F", nc, a_nt))
             elif is_block and ((src, col) in blank or (col == "B" and src in date_rows)):
                 cells.append(f'<c r="{nc}"{a_nt}/>')
@@ -525,19 +523,22 @@ def plan_append_week(path, sheet_name, label):
                     if vm:
                         new_consts[nc] = float(vm.group(1))
                 elif t == "s":
-                    new_consts[nc] = "x"      # text label (only needed so formulas that touch it behave as in Excel)
+                    new_consts[nc] = "x"      # text label (only so formulas that touch it behave as in Excel)
+        if is_block and link and src == tmpl.label_row:
+            cells = label_extras(cells, dst)
+            new_consts[f"{L(rc)}{dst}"] = float(tmpl.rate_embedded)
         return (f'<row r="{dst}"{attrs}>', cells, "</row>")
 
     parts = []
     for src in gap_src:
         if src in rows:
-            parts.append(clone_row(src, gap_start + (src - gap_src[0]), False))
+            parts.append(clone_row(src, gap_dst_start + (src - gap_src[0]), False))
     for src in range(tmpl.label_row, last_tmpl + 1):
         if src in rows:
             parts.append(clone_row(src, src + delta, True))
     new_last = last_tmpl + delta
 
-    cells_all = dict(orig)
+    cells_all = dict(base_cells)
     for nc, f in new_formulas.items():
         cells_all[nc] = (f, None)
     for nc, v in new_consts.items():
@@ -564,13 +565,68 @@ def plan_append_week(path, sheet_name, label):
         return f'<c r="{nc}"{a_nt}>{fx}</c>'
 
     out = []
-    for p in parts:
-        if isinstance(p, str):
-            out.append(p)
+    for part in parts:
+        if isinstance(part, str):
+            out.append(part)
         else:
-            head, cells, tail = p
+            head, cells, tail = part
             out.append(head + "".join(fcell(c[1], c[2]) if isinstance(c, tuple) else c for c in cells) + tail)
-    rows_xml = "".join(out)
+    return {"rows_xml": "".join(out), "new_last": new_last, "formulas": len(new_formulas), "pairs": pairs,
+            "unsupported": sum(1 for v in results.values() if v[0] == "unsupported"), "linked": link,
+            "last_tmpl": last_tmpl}
+
+
+def plan_append_week(path, sheet_name, label):
+    """Plan a new, empty weekly section appended below the last one of a sheet, cloned from the latest week
+    (row attributes, styles, labels and formulas), so it has exactly the same format. Nothing existing moves."""
+    from .parser import parse_workbook
+
+    label = " ".join(str(label).split())
+    if not LABEL_RE.match(label):
+        raise UnsupportedEdit("The week label must look like 14.11.26 to 20.11.26.")
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        bad = [n for n in names if n.startswith(UNSUPPORTED_PARTS)]
+        if bad:
+            raise ReadOnlyWorkbook(f"Workbook contains features that cannot be preserved safely ({bad[0]}). It is read-only.")
+        sheet_part = _sheet_part(zf, sheet_name)
+        sheet_xml = zf.read(sheet_part).decode("utf-8")
+        wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+        ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
+        rels_xml = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    if "<sheetProtection" in sheet_xml or "<workbookProtection" in wb_xml:
+        raise ReadOnlyWorkbook("Workbook or sheet protection is enabled. It is read-only.")
+    for tag in ("<mergeCell", "<conditionalFormatting", "<dataValidation", "<tableParts"):
+        if tag in sheet_xml:
+            raise ReadOnlyWorkbook("This workbook uses merged cells, conditional formatting or validation, which a new week "
+                                   "cannot copy safely. Add the week in Excel.")
+
+    parsed = parse_workbook(path)
+    secs = [x for x in parsed.sections if x.sheet == (sheet_name or parsed.sheet_name)]
+    if not secs:
+        raise UnsupportedEdit("This sheet has no weeks to copy the layout from.")
+    tmpl = secs[-1]
+    rows = _xml_rows(sheet_xml)
+    last_tmpl = _last_content(rows, tmpl.label_row, max(rows))
+    if last_tmpl is None:
+        raise UnsupportedEdit("Could not read the layout of the latest week.")
+    # Spacing between weeks varies in real workbooks (1 to 10 blank rows). Use the most common gap among the
+    # last 8 weeks and clone the styled spacer rows (if any) from the latest week pair that had exactly that gap.
+    pair_gaps = []
+    for a_, b_ in zip(secs, secs[1:]):
+        lp = _last_content(rows, a_.label_row, b_.label_row - 1)
+        if lp is not None:
+            pair_gaps.append(list(range(lp + 1, b_.label_row)))
+    if pair_gaps:
+        size = Counter(len(g) for g in pair_gaps[-8:]).most_common(1)[0][0]
+        gap_src = next(g for g in reversed(pair_gaps) if len(g) == size)
+    else:
+        gap_src = [last_tmpl + 1, last_tmpl + 2]
+    xml_last = max(rows)
+    new_start = xml_last + 1 + len(gap_src)
+    orig = load_eval_cells(path, sheet_name)
+    blk = _clone_block(rows, orig, tmpl, label, new_start, gap_src if pair_gaps else [], xml_last + 1, orig)
+    rows_xml, new_last = blk["rows_xml"], blk["new_last"]
     new_sheet = sheet_xml.replace("</sheetData>", rows_xml + "</sheetData>", 1)
     dm = re.search(r'<dimension ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/>', new_sheet)
     if dm:
@@ -582,11 +638,11 @@ def plan_append_week(path, sheet_name, label):
         drop.append("xl/calcChain.xml")
         new_ct, new_rels = CALC_OVERRIDE_RE.sub("", ct_xml), CALC_REL_RE.sub("", rels_xml)
     return {"sheet_part": sheet_part, "new_sheet": new_sheet, "new_wb": _with_full_calc(wb_xml), "new_ct": new_ct,
-            "new_rels": new_rels, "drop": drop, "rows_xml": rows_xml, "label": label, "pairs": pairs,
-            "first_row": new_start, "last_row": new_last, "formulas": len(new_formulas),
-            "unsupported": sum(1 for v in results.values() if v[0] == "unsupported"),
+            "new_rels": new_rels, "drop": drop, "rows_xml": rows_xml, "label": label, "pairs": blk["pairs"],
+            "first_row": new_start, "last_row": new_last, "formulas": blk["formulas"], "unsupported": blk["unsupported"],
             "tmpl_kinds": [k for (_r, k, *_x) in tmpl.rows], "tmpl_cols": [(c, h) for c, h, _n in tmpl.columns],
-            "tmpl_seq": tmpl.seq, "old_sections": len(secs), "old_formulas": parsed.report["formulas"]}
+            "tmpl_seq": tmpl.seq, "old_sections": len(parsed.sections), "old_formulas": parsed.report["formulas"],
+            "sheet": tmpl.sheet, "linked": blk["linked"]}
 
 
 def verify_append(orig_path, new_path, plan, sheet_name):
@@ -645,7 +701,7 @@ def verify_append(orig_path, new_path, plan, sheet_name):
         return problems
     try:
         res = parse_workbook(new_path)
-        new = res.sections[-1]
+        new = [x for x in res.sections if x.sheet == plan["sheet"]][-1]
         if len(res.sections) != plan["old_sections"] + 1:
             problems.append("The new week was not recognised as one extra section.")
         elif new.label_raw.strip() != plan["label"]:

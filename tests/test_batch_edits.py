@@ -144,7 +144,8 @@ def test_database_from_version_1_0_0_is_upgraded_and_reimported(tmp_path, wb_pat
     svc2.reconcile_all("startup")                                  # same file hash, but parser version is older: must re-import
     c = svc2.conn()
     assert {r["name"] for r in c.execute("PRAGMA table_info(pending_edits)")} >= {"text"}
-    assert c.execute("SELECT parser_version FROM workbooks").fetchone()[0] == 2
+    from app.parser import PARSER_VERSION
+    assert c.execute("SELECT parser_version FROM workbooks").fetchone()[0] == PARSER_VERSION
     _, sid = rows_of(svc2, wid)
     g = analytics.week_grid(c, sid)
     assert all(c_["editable"] for r in g["rows"] if r["kind"] == "pc" for col, c_ in r["cells"].items() if col in {x["col"] for x in g["columns"]})

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS employee_aliases(
 CREATE TABLE IF NOT EXISTS sections(
   id INTEGER PRIMARY KEY, workbook_id INT, seq INT, label_raw TEXT, label_norm TEXT,
   week_start TEXT, week_end TEXT, parsed_start TEXT, parsed_end TEXT,
-  date_status TEXT, date_note TEXT, label_row INT, header_row INT, first_row INT, last_row INT);
+  date_status TEXT, date_note TEXT, label_row INT, header_row INT, first_row INT, last_row INT,
+  sheet TEXT, count_text TEXT, rate_cell TEXT, rate_value REAL, rate_linked INT DEFAULT 0, rate_embedded REAL, wages_row INT);
 CREATE TABLE IF NOT EXISTS section_columns(
   id INTEGER PRIMARY KEY, section_id INT, col TEXT, header_raw TEXT, employee_id INT);
 CREATE TABLE IF NOT EXISTS section_rows(
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS edit_history(
   id INTEGER PRIMARY KEY, workbook_id INT, at TEXT, cell TEXT, old_value TEXT, new_value TEXT,
   status TEXT, detail TEXT, backup_id INT);
 CREATE TABLE IF NOT EXISTS pending_edits(
-  id INTEGER PRIMARY KEY, workbook_id INT, row INT, col TEXT, value REAL, base_sha TEXT, created_at TEXT);
+  id INTEGER PRIMARY KEY, workbook_id INT, row INT, col TEXT, value REAL, base_sha TEXT, created_at TEXT, text TEXT, sheet TEXT);
 CREATE TABLE IF NOT EXISTS backups(
   id INTEGER PRIMARY KEY, workbook_id INT, at TEXT, path TEXT, sha256 TEXT, size INT,
   reason TEXT, kind TEXT DEFAULT 'workbook');
@@ -67,9 +68,16 @@ def _migrate(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(pending_edits)")}
     if "text" not in cols:
         conn.execute("ALTER TABLE pending_edits ADD COLUMN text TEXT")
+    if "sheet" not in cols:
+        conn.execute("ALTER TABLE pending_edits ADD COLUMN sheet TEXT")
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(workbooks)")}
     if "parser_version" not in cols:
         conn.execute("ALTER TABLE workbooks ADD COLUMN parser_version INTEGER DEFAULT 1")
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sections)")}
+    for name, decl in (("sheet", "TEXT"), ("count_text", "TEXT"), ("rate_cell", "TEXT"), ("rate_value", "REAL"),
+                       ("rate_linked", "INT DEFAULT 0"), ("rate_embedded", "REAL"), ("wages_row", "INT")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE sections ADD COLUMN {name} {decl}")
     conn.commit()
 
 
@@ -177,8 +185,8 @@ def import_workbook(conn, wid, source="manual", force=False) -> dict:
         raise
 
     st = path.stat()
-    prev = {(r["row"], r["col"]): (r["value_num"], r["value_text"], r["formula"])
-            for r in conn.execute("SELECT row, col, value_num, value_text, formula FROM cells WHERE workbook_id=?", (wid,))}
+    prev = {(r["sheet"], r["row"], r["col"]): (r["value_num"], r["value_text"], r["formula"])
+            for r in conn.execute("SELECT sheet, row, col, value_num, value_text, formula FROM cells WHERE workbook_id=?", (wid,))}
     prev_sections = conn.execute("SELECT COUNT(*) FROM sections WHERE workbook_id=?", (wid,)).fetchone()[0]
     aliases = _alias_map(conn)
     overrides = {r["label_norm"]: r for r in conn.execute("SELECT * FROM week_overrides WHERE workbook_id=?", (wid,))}
@@ -209,15 +217,17 @@ def import_workbook(conn, wid, source="manual", force=False) -> dict:
         new = {}
         for sec in result.sections:
             label_norm = " ".join(sec.label_raw.split()).casefold()
-            ov = overrides.get(label_norm)
+            ov = overrides.get(f"{sec.sheet}::{label_norm}") or (overrides.get(label_norm) if sec.sheet == result.sheet_name else None)
             ws_, we_ = (ov["week_start"], ov["week_end"]) if ov else (sec.parsed_start, sec.parsed_end)
             sid = conn.execute(
                 "INSERT INTO sections(workbook_id, seq, label_raw, label_norm, week_start, week_end, parsed_start,"
-                " parsed_end, date_status, date_note, label_row, header_row, first_row, last_row)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " parsed_end, date_status, date_note, label_row, header_row, first_row, last_row,"
+                " sheet, count_text, rate_cell, rate_value, rate_linked, rate_embedded, wages_row)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (wid, sec.seq, sec.label_raw.strip(), label_norm, ws_, we_, sec.parsed_start, sec.parsed_end,
                  "override" if ov else sec.date_status, sec.date_note, sec.label_row, sec.header_row,
-                 sec.first_row, sec.last_row)).lastrowid
+                 sec.first_row, sec.last_row, sec.sheet, sec.count_text, sec.rate_cell, sec.rate_value,
+                 1 if sec.rate_linked else 0, sec.rate_embedded, sec.wages_row)).lastrowid
             for col, raw, n in sec.columns:
                 conn.execute("INSERT INTO section_columns(section_id, col, header_raw, employee_id) VALUES(?,?,?,?)",
                              (sid, col, raw, emp_id(n)))
@@ -229,9 +239,9 @@ def import_workbook(conn, wid, source="manual", force=False) -> dict:
                     "INSERT OR REPLACE INTO cells(workbook_id, section_id, sheet, row, col, kind, row_label, employee_id,"
                     " value_num, value_text, formula, cached_error, entry_date, entry_index)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (wid, sid, result.sheet_name, c.row, c.col, c.kind, c.row_label, eid, c.value_num,
+                    (wid, sid, sec.sheet, c.row, c.col, c.kind, c.row_label, eid, c.value_num,
                      c.value_text, c.formula, c.cached_error, c.entry_date, c.entry_index))
-                new[(c.row, c.col)] = (c.value_num, c.value_text, c.formula)
+                new[(sec.sheet, c.row, c.col)] = (c.value_num, c.value_text, c.formula)
 
         # employee alias suggestions (never auto-merged)
         for s in result.report["alias_suggestions"]:
@@ -247,7 +257,7 @@ def import_workbook(conn, wid, source="manual", force=False) -> dict:
         summary = {
             "sections_before": prev_sections, "sections_after": len(result.sections),
             "cells_changed": len(changed), "cells_added": len(added), "cells_removed": len(removed),
-            "sample": [{"row": k[0], "col": k[1], "old": o[0] if o[0] is not None else o[1],
+            "sample": [{"sheet": k[0], "row": k[1], "col": k[2], "old": o[0] if o[0] is not None else o[1],
                         "new": n[0] if n[0] is not None else n[1]} for k, o, n in changed[:40]],
             "warnings": len(result.report["warnings"]),
         }

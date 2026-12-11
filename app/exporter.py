@@ -40,9 +40,10 @@ def _source_styles(conn, rows):
     for wid in {r["workbook_id"] for r in rows}:
         wb = conn.execute("SELECT path, sheet_name FROM workbooks WHERE id=?", (wid,)).fetchone()
         try:
-            ws = load_workbook(wb["path"])[wb["sheet_name"]]
+            book = load_workbook(wb["path"])
+            ws = book[wb["sheet_name"]]
             base_font = next((c.font for r in ws.iter_rows(min_row=1, max_row=40) for c in r if c.value is not None), None)
-            styles[wid] = {"ws": ws, "font": (base_font.name, base_font.sz) if base_font else ("Calibri", 11)}
+            styles[wid] = {"wb": book, "font": (base_font.name, base_font.sz) if base_font else ("Calibri", 11)}
         except Exception:
             styles[wid] = None
     return styles
@@ -72,31 +73,66 @@ def _filter_lines(f):
     return [(k, ", ".join(map(str, v)) if isinstance(v, list) else v) for k, v in (f or {}).items() if v not in (None, [], "")] or [("(none)", "All records")]
 
 
+def _write_matrix(ws, m, font):
+    """The weeks x employees sheet: PRODN per week per employee, then the footer rows."""
+    multi = len(m["sheets"]) > 1
+    emps = m["employees"]
+    ws.append(["Weeks"] + [e["name"] for e in emps] + ["All employees"])
+    for c in ws[ws.max_row]:
+        c.font = Font(name=font[0], size=font[1], bold=True)
+        c.fill = HEADER_FILL
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for w in m["weeks"]:
+        label = (f"{w['sheet']} - Week {w['seq']}" if multi else f"Week {w['seq']}") + f" ({w['label']})"
+        ws.append([label] + [(w["values"].get(str(e["id"])) or {}).get("production") for e in emps] + [w["total"]])
+    t = m["totals"]
+    foot = [("TOTAL PRODN", "production", m["all"]["production"]), ("TOTAL Waste", "waste", m["all"]["waste"]),
+            ("TOTAL Wages", "wages", m["all"]["wages"]), ("Days (weeks x 7)", "days", None), ("Avg pro (PRODN / Days)", "avg_pro", None)]
+    for name, key, allv in foot:
+        ws.append([name] + [t[str(e["id"])][key] for e in emps] + [allv])
+        for c in ws[ws.max_row]:
+            c.font = Font(name=font[0], size=font[1], bold=True)
+    ws.append([])
+    ws.append(["SUM(TOT PRODN)", m["all"]["production"]])
+    ws.append(["SUM(TOT WASTE)", m["all"]["waste"]])
+    ws.append(["Waste % (waste / production x 100)", m["all"]["waste_pct"]])
+    for row in ws.iter_rows(min_row=2):
+        for c in row[1:]:
+            if isinstance(c.value, (int, float)):
+                c.number_format = "0.00"
+    ws.freeze_panes = "B2"
+    _widths(ws, [34] + [14] * len(emps) + [16])
+
+
 def export_filtered(conn, f, out_dir, workbook_id=None):
     res = analytics.query_entries(conn, f, limit=10**7)
     rows = res["rows"]
     styles = _source_styles(conn, rows)
     font = next((s["font"] for s in styles.values() if s), ("Calibri", 11))
     wb = Workbook()
-    ws = wb.active
-    ws.title = "Entries"
-    _header(ws, ["Workbook", "Week no.", "Week label", "Week start", "Week end", "Employee", "Kind", "Row label",
+    _write_matrix(wb.active, analytics.matrix(conn, f), font)
+    wb.active.title = "Weeks"
+    ws = wb.create_sheet("Entries")
+    _header(ws, ["Workbook", "Sheet", "Week no.", "Week label", "Week start", "Week end", "Employee", "Kind", "Row label",
                  "Entry no.", "Entry date", "Value", "Note / text", "Excel cell"], font)
     for r in rows:
-        ws.append([r["workbook"], r["week_no"], r["week_label"], _d(r["week_start"]), _d(r["week_end"]), r["employee"],
+        ws.append([r["workbook"], r["sheet"], r["week_no"], r["week_label"], _d(r["week_start"]), _d(r["week_end"]), r["employee"],
                    r["kind"], r["row_label"], r["entry_index"], _d(r["entry_date"]), r["value_num"],
                    r["value_text"] or r["cached_error"], r["cell"]])
         row = ws.max_row
-        for col in (4, 5, 10):
+        for col in (5, 6, 11):
             ws.cell(row, col).number_format = "dd-mm-yyyy"
         st = styles.get(r["workbook_id"])
         if st and r["value_num"] is not None:
-            ws.cell(row, 11).number_format = st["ws"][r["cell"]].number_format
+            try:
+                ws.cell(row, 12).number_format = st["wb"][r["sheet"]][r["cell"]].number_format
+            except KeyError:
+                pass
         for c in ws[row]:
             c.font = Font(name=font[0], size=font[1])
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
-    _widths(ws, [20, 9, 24, 12, 12, 16, 10, 12, 9, 12, 12, 26, 11])
+    _widths(ws, [20, 10, 9, 24, 12, 12, 16, 10, 12, 9, 12, 12, 26, 11])
 
     sm = wb.create_sheet("Summary")
     _header(sm, ["Statistic", "Value"], font)
@@ -158,16 +194,17 @@ def export_summary(conn, f, out_dir, workbook_id=None):
     e[e.max_row][0].font = Font(bold=True)
     _widths(e, [18, 8, 14, 16, 8, 18, 9])
     w = wb.create_sheet("Weeks")
-    _header(w, ["Workbook", "Week no.", "Week label", "Production", "Employee wages", "Weekly wage total (as in Excel)", "Days"], font)
+    _header(w, ["Workbook", "Sheet", "Week no.", "Week label", "Production", "Waste", "Waste %", "Employee wages", "Days"], font)
     for r in s["weeks"]:
-        w.append([r["workbook"], r["week_no"], r["week_label"], r["production"], r["employee_wages"],
-                  r["wage_total_as_in_excel"], r["days"]])
-    _widths(w, [18, 9, 24, 14, 16, 30, 8])
+        w.append([r["workbook"], r["sheet"], r["week_no"], r["week_label"], r["production"], r["waste"], r["waste_pct"],
+                  r["employee_wages"], r["days"]])
+        w.cell(w.max_row, 7).number_format = "0.00"
+    _widths(w, [18, 10, 9, 24, 14, 10, 10, 16, 8])
     d = wb.create_sheet("Definitions")
     for line in [
         "Values are calculated by the app from Excel's own results; formulas in the source workbook are untouched.",
         "Production = sum of the PRODN cells. Employee wages = sum of the Wages cells per employee.",
-        "Weekly wage total (as in Excel) is Excel's own total cell for the week; it includes the fixed amount added by the workbook's formula.",
+        "Waste % = Waste / Production x 100 (the same as the workbook's own waste percentage cell).",
         "Production per day = production / Days, shown only where Days is above zero.",
         "Weeks without a valid date range are excluded when a date filter is applied.",
     ]:

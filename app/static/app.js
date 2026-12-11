@@ -30,7 +30,9 @@ async function api(method, url, body) {
   if (!r.ok) {
     const det = data && data.detail;
     const msg = typeof det === "string" ? det : Array.isArray(det) ? det.map(e => e.msg || JSON.stringify(e)).join("; ") : det && (det.message || JSON.stringify(det));
-    throw new Error(msg || r.statusText);
+    const err = new Error(msg || r.statusText);
+    err.data = data; err.status = r.status;
+    throw err;
   }
   return data;
 }
@@ -44,6 +46,7 @@ function toast(msg, bad) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.className = ""), bad ? 8000 : 3800);
 }
+const errorText = e => (e && e.message) || "Something went wrong.";
 const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
 
 const ICON = {
@@ -54,19 +57,19 @@ const ICON = {
 const NAV = [["weeks", "Weeks"], ["workbooks", "Workbooks"], ["settings", "Settings & Backups"]];
 
 const S = {
-  view: "weeks", mode: "sheet", wid: null, status: null, week: null, emp: null, weekSearch: "",
+  view: "weeks", mode: "sheet", wid: null, status: null, week: null, sheet: null, emp: null, weekSearch: "", rateDirty: false,
   stage: new Map(),                         // "row|col" -> {row, col, value}
-  f: { dateFrom: "", dateTo: "", weeks: "", emps: [], kinds: [], vmin: "", vmax: "", rmin: "", rmax: "", text: "" },
+  f: { sheet: null, dateFrom: "", dateTo: "", weeks: "", emps: [] },
   sort: { key: null, dir: 1 }, lastExport: null, report: null, highlight: null, focusKey: null,
 };
 const workbooks = () => (S.status ? S.status.workbooks : []);
 const curWid = () => S.wid || (workbooks()[0] && workbooks()[0].id) || null;
 const baseF = () => (S.wid ? { workbook_ids: [S.wid] } : {});
-const dirty = () => S.stage.size > 0;
+const dirty = () => S.stage.size > 0 || S.rateDirty;
 function confirmLeave() {
   if (!dirty()) return true;
-  if (!confirm(`You have ${S.stage.size} unsaved change(s). Discard them?`)) return false;
-  S.stage.clear();
+  if (!confirm(`You have ${S.stage.size + (S.rateDirty ? 1 : 0)} unsaved change(s). Discard them?`)) return false;
+  S.stage.clear(); S.rateDirty = false;
   return true;
 }
 
@@ -163,18 +166,47 @@ async function vWeeks() {
   return el("div", {}, el("h1", {}, "Weeks"), seg, body);
 }
 
+/* ---- dialogs */
+function openModal({ title, body, actions, wide }) {
+  let back;
+  const close = () => { back.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = e => { if (e.key === "Escape") close(); };
+  back = el("div", { class: "modal-back", role: "dialog", "aria-modal": "true", "aria-label": title, onclick: e => { if (e.target === back) close(); } },
+    el("div", { class: "modal" + (wide ? " wide" : "") }, el("h2", {}, title), body, el("div", { class: "row end", style: "margin-top:16px" }, actions(close))));
+  document.body.append(back);
+  document.addEventListener("keydown", onKey);
+  const f = back.querySelector("input:not([disabled])"); if (f) f.focus();
+  return { close, back };
+}
+function dateInputs(startIso, endIso) {
+  const start = el("input", { type: "date", value: startIso, "aria-label": "Starts" }), end = el("input", { type: "date", value: endIso, "aria-label": "Ends" });
+  start.addEventListener("change", () => {
+    if (!start.value) return;
+    const d = new Date(start.value + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 6);
+    end.value = d.toISOString().slice(0, 10);
+  });
+  return { start, end, row: el("div", { class: "row", style: "margin:12px 0" }, el("label", {}, "Starts", start), el("label", {}, "Ends", end)) };
+}
+
 /* ---- sheet mode: the workbook, week by week, editable like Excel */
 const NUM = /^-?(\d+\.?\d*|\.\d+)$/;
 let previewTimer, previewSeq = 0;
 
 async function sheetMode() {
   const wid = curWid();
-  const list = await api("GET", "/api/weeks?workbook_id=" + wid);
-  if (!list.length) return el("div", { class: "empty" }, "No weekly sections were found in this workbook.");
+  const [sheets, allWeeks] = await Promise.all([api("GET", "/api/sheets?workbook_id=" + wid), api("GET", "/api/weeks?workbook_id=" + wid)]);
+  if (!sheets.length) return el("div", { class: "empty" }, "No weekly sections were found in this workbook.");
+  if (!S.sheet || !sheets.some(s => s.name === S.sheet)) S.sheet = sheets[sheets.length - 1].name;
+  const list = allWeeks.filter(w => w.sheet === S.sheet);
   if (!S.week || !list.some(w => w.id === S.week)) S.week = list[list.length - 1].id;
+  S.countRates = new Map();                                    // yarn counts used so far -> the rate last used with them
+  allWeeks.slice().sort((a, b) => (a.week_start || "").localeCompare(b.week_start || "")).forEach(w => {
+    const r = w.rate_linked ? w.rate_value : w.rate_embedded;
+    if (w.count_text && r != null) S.countRates.set(String(w.count_text).trim(), r);
+  });
   const grid = await api("GET", "/api/weeks/" + S.week);
-  S.grid = grid;
-  const idx = list.findIndex(w => w.id === S.week);
+  S.grid = grid; S.rateDirty = false;
+  const idx = list.findIndex(w => w.id === S.week), s = grid.section;
   const goWeek = id => { if (!confirmLeave()) return; S.week = id; render(); };
   const q = S.weekSearch.trim().toLowerCase();
   const shown = list.filter(w => !q || `week ${w.seq} ${w.label_raw}`.toLowerCase().includes(q));
@@ -182,27 +214,36 @@ async function sheetMode() {
     el("input", { class: "search", type: "search", placeholder: "Find a week…", value: S.weekSearch, "aria-label": "Find a week", "data-key": "weekSearch",
       oninput: e => { S.weekSearch = e.target.value; S.focusKey = "weekSearch"; render(); } }),
     shown.map(w => el("button", { class: w.id === S.week ? "on" : "", onclick: () => goWeek(w.id) },
-      `Week ${w.seq}`, el("small", {}, w.label_raw + (w.date_status === "warn" || w.date_status === "invalid" ? "  ⚠" : "")),
+      `Week ${w.seq}`, el("small", {}, w.label_raw.trim() + (w.date_status === "warn" || w.date_status === "invalid" ? "  ⚠" : "")),
       w.production != null ? el("small", {}, "Production ", el("b", {}, fmt(w.production))) : null)));
   const side = el("div", { class: "sidecol" }, weekList,
-    el("button", { class: "btn pri addweek", onclick: openNewWeek, title: "Adds an empty week below the last one, in the same format" },
+    el("button", { class: "btn pri addweek", onclick: openNewWeek, title: "Adds an empty week below the last one of this sheet, in the same format" },
       "Add Entry", el("small", {}, "new empty week")));
-  const s = grid.section;
   const toolbar = el("div", { class: "toolbar" },
     el("button", { class: "btn sm", disabled: idx <= 0, onclick: () => goWeek(list[idx - 1].id), "aria-label": "Previous week" }, "‹ Prev"),
-    el("h2", {}, `Week ${s.seq}: ${s.label_raw}`),
+    el("h2", {}, `Week ${s.seq}`, el("span", { class: "dates" }, s.label_raw.trim())),
     el("button", { class: "btn sm", disabled: idx >= list.length - 1, onclick: () => goWeek(list[idx + 1].id), "aria-label": "Next week" }, "Next ›"),
     el("button", { class: "btn sm", disabled: idx >= list.length - 1, onclick: () => goWeek(list[list.length - 1].id) }, "Latest"),
     el("button", { class: "btn pri", id: "saveBtn", disabled: true, onclick: saveStaged, title: "Writes your changes into the Excel file" }, "Save to Excel"));
   const savebar = el("div", { class: "savebar", id: "savebar", hidden: true },
     el("span", { id: "savetext" }),
-    el("span", { class: "row" }, el("button", { class: "btn", onclick: () => { S.stage.clear(); render(); } }, "Discard"),
+    el("span", { class: "row" }, el("button", { class: "btn", onclick: () => { S.stage.clear(); S.rateDirty = false; render(); } }, "Discard"),
       el("button", { class: "btn pri", onclick: saveStaged }, "Save to Excel")));
-  const out = el("div", { class: "split" }, side, el("div", {},
+  const out = el("div", {}, yearTabs(sheets), el("div", { class: "split" }, side, el("div", { class: "wk" },
     toolbar, dateFix(s),
-    el("p", { class: "sub", style: "margin-bottom:10px" }, "Click any white cell and type, like Excel. Tab moves right, Enter moves down. Totals recalculate as you type; nothing is written until you press Save to Excel. Use Add Entry to start the next week."),
-    renderGrid(grid), savebar));
+    el("div", { class: "info-row" }, rateCard(grid), statsCard()),
+    renderGrid(grid),
+    el("p", { class: "hint" }, "Click a white cell and type. Tab moves right, Enter moves down, totals recalculate as you type, and nothing is written until you press Save to Excel."),
+    savebar)));
+  refreshSummary();
   return out;
+}
+function yearTabs(sheets) {
+  return el("div", { class: "tabs", role: "tablist", "aria-label": "Year sheets" }, el("span", { class: "tabs-l" }, "Year sheet"),
+    sheets.map(sh => el("button", { class: "tab" + (sh.name === S.sheet ? " on" : ""), role: "tab", "aria-selected": sh.name === S.sheet ? "true" : "false",
+      onclick: () => { if (!confirmLeave()) return; S.sheet = sh.name; S.week = null; S.weekSearch = ""; render(); } },
+      sh.name, el("small", {}, `${sh.weeks} wk`))),
+    el("button", { class: "tab add", onclick: openNewSheet, title: "Create a new sheet for a new year in this workbook" }, "+ New year"));
 }
 function dateFix(s) {
   if (!["warn", "invalid"].includes(s.date_status)) return null;
@@ -215,23 +256,76 @@ function dateFix(s) {
         toast("Dates corrected."); render();
       }) }, "Use these dates")));
 }
+
+/* ---- yarn count & rate (linked boxes) and the week summary */
+function rateCard(grid) {
+  const r = grid.rate, val = r.value == null ? "" : String(r.value);
+  S.rate = { count: r.count || "", value: val, orig: { count: r.count || "", value: val } };
+  const countIn = el("input", { type: "text", list: "known-counts", maxlength: 20, placeholder: "e.g. 30 S", value: S.rate.count, disabled: !r.editable, autocomplete: "off",
+    "aria-label": "Yarn count", oninput: e => { S.rate.count = e.target.value; fillKnownRate(); rateChanged(); } });
+  const rateIn = el("input", { type: "text", inputmode: "decimal", placeholder: "0", value: val, disabled: !r.editable, autocomplete: "off",
+    "aria-label": "Rate per unit", oninput: e => { S.rate.value = e.target.value; rateChanged(); } });
+  S.rateEls = { count: countIn, rate: rateIn };
+  const note = r.linked ? "Wages = PRODN × rate. Changing it recalculates this week's wages."
+    : r.editable ? `The rate (${r.value}) is written inside this week's wages formulas. Saving a new one links the formulas to this box.`
+    : "This week's wages formulas are not in the standard form, so the rate can't be edited here.";
+  return el("div", { class: "card rate" }, el("h3", {}, "Yarn count & rate"),
+    el("div", { class: "row" }, el("label", {}, "Count", countIn), el("span", { class: "link", "aria-hidden": "true" }, "⇄"), el("label", {}, "Rate / unit", rateIn)),
+    el("datalist", { id: "known-counts" }, [...S.countRates].map(([c, rt]) => el("option", { value: c }, `rate ${rt}`))),
+    el("p", { class: "muted small" }, note));
+}
+function fillKnownRate() {                                      // choosing a count used before fills in the rate it had
+  const c = S.rate.count.trim();
+  if (S.countRates.has(c)) { const v = String(S.countRates.get(c)); if (S.rate.value !== v) { S.rate.value = v; S.rateEls.rate.value = v; } }
+}
+function rateChanged() {
+  const r = S.rate, txt = r.value.trim(), okNum = txt !== "" && NUM.test(txt);
+  S.rateEls.rate.classList.toggle("bad", txt !== "" && !okNum);
+  S.rateDirty = (r.count.trim() !== r.orig.count.trim() || txt !== r.orig.value.trim()) && okNum;
+  updateBar(); schedulePreview();
+}
+function statsCard() {
+  S.statEls = {};
+  const stat = (key, label, tip) => { const v = el("div", { class: "v" }, "—"); S.statEls[key] = v; return el("div", { class: "stat", title: tip || "" }, el("div", { class: "k" }, label), v); };
+  return el("div", { class: "card stats", "aria-live": "polite" }, el("h3", {}, "This week"),
+    el("div", { class: "statgrid" }, stat("prod", "Production"), stat("waste", "Waste"), stat("wpct", "Waste %", "Waste ÷ Production × 100"), stat("wages", "Wages"), stat("days", "Days")));
+}
+function refreshSummary() {
+  if (!S.statEls || !S.grid) return;
+  const g = S.grid, ex0 = g.extra_columns[0], cols = g.columns.map(c => c.col);
+  const rowOf = k => g.rows.find(r => r.kind === k);
+  const calc = (row, col) => { const td = row && S.calcRC.get(row.row + "|" + col); return td && td.dataset.num !== "" ? Number(td.dataset.num) : null; };
+  const prod = ex0 ? calc(rowOf("prodn"), ex0) : null, waste = ex0 ? calc(rowOf("waste"), ex0) : null;
+  const wagesRow = rowOf("wages"), daysRow = rowOf("days");
+  const wages = wagesRow ? cols.reduce((a, c) => a + (calc(wagesRow, c) || 0), 0) : null;
+  let days = null;
+  if (daysRow) { days = 0; for (const c of cols) { const inp = S.inputs.get(daysRow.row + "|" + c), v = inp ? Number(inp.value) : NaN; if (Number.isFinite(v)) days += v; } }
+  const set = (k, t) => { S.statEls[k].textContent = t; };
+  set("prod", prod == null ? "—" : fmt(prod)); set("waste", waste == null ? "—" : fmt(waste));
+  set("wpct", prod && waste != null ? fmt(waste / prod * 100) + " %" : "—");
+  set("wages", wages == null ? "—" : fmt(wages)); set("days", days == null ? "—" : fmt(days, 1));
+}
+
+/* ---- the grid */
 function renderGrid(grid) {
-  S.inputs = new Map(); S.calc = new Map(); S.labelTd = new Map(); S.rowObj = new Map();
-  const cols = grid.columns.map(c => c.col), all = [...cols, ...grid.extra_columns];
+  S.inputs = new Map(); S.calc = new Map(); S.calcRC = new Map(); S.rowObj = new Map();
+  const cols = grid.columns.map(c => c.col), extra = grid.extra_columns, latest = grid.is_latest;
+  const filled = col => grid.rows.filter(r => r.cells[col] && r.cells[col].editable && r.cells[col].v != null).length;
   const head = el("tr", {}, el("th", {}, "Row"),
-    grid.columns.map(c => el("th", { class: "num emp", title: "Open this employee's history", onclick: () => { if (!confirmLeave()) return; S.emp = c.employee_id; S.mode = "employees"; render(); } }, c.employee)),
-    grid.extra_columns.map(() => el("th", {}, "")));
+    grid.columns.map(c => el("th", { class: "num emp" }, el("div", { class: "empcell" },
+      el("button", { class: "empname", title: `Rename ${c.employee}`, onclick: () => openRename(c) }, c.employee),
+      latest ? el("button", { class: "x", title: `Remove ${c.employee} from this week`, "aria-label": `Remove ${c.employee}`, onclick: () => openRemove(c, filled(c.col)) }, "×") : null))),
+    latest ? el("th", { class: "addcol" }, el("button", { class: "plus", title: "Add an employee to this week", "aria-label": "Add an employee", onclick: openAddEmployee }, "+")) : null,
+    extra.map((_c, i) => el("th", { class: "num tot" }, i === 0 ? "Total" : i === 1 ? "Waste %" : "")));
   const body = grid.rows.map(r => {
     S.rowObj.set(r.row, r);
-    const lab = el("td", { class: "lab" }, r.label || r.entry_date || "", !r.label && !r.entry_date && r.kind === "entry" ? el("span", { class: "muted" }, "entry " + r.entry_index) : null);
-    lab.dataset.orig = lab.textContent;
-    S.labelTd.set(r.row, lab);
-    return el("tr", { class: "k-" + r.kind }, lab, all.map(col => {
+    const label = r.label || r.entry_date || (r.kind === "entry" ? "Entry " + r.entry_index : r.kind === "avg_wage_per_day" ? "Wages / day" : "");
+    const cell = col => {
       const c = r.cells[col];
       if (!c) return el("td", {});
       const coord = col + r.row;
       if (c.editable) {
-        const inp = el("input", { type: "text", inputmode: "decimal", autocomplete: "off", value: disp(c.v), "aria-label": `${r.label || r.kind} ${coord}` });
+        const inp = el("input", { type: "text", inputmode: "decimal", autocomplete: "off", value: disp(c.v), "aria-label": `${label || r.kind} ${coord}` });
         inp.dataset.row = r.row; inp.dataset.col = col; inp.dataset.orig = c.v == null ? "" : String(c.v);
         inp.addEventListener("input", () => onCellInput(inp));
         inp.addEventListener("focus", () => inp.select());
@@ -239,12 +333,16 @@ function renderGrid(grid) {
         S.inputs.set(`${r.row}|${col}`, inp);
         return el("td", { class: "edit" }, inp);
       }
-      const text = c.err ? "—" : c.v != null ? fmt(c.v) : (c.t || "");
+      const suffix = c.kind === "waste_pct" ? " %" : "";
+      const text = c.err ? "—" : c.v != null ? fmt(c.v) + suffix : (c.t || "");
       const td = el("td", { class: "num" + (c.f ? " calc" : "") + (c.err ? " err" : ""), title: c.f || c.err || "", "data-coord": coord }, text);
-      td.dataset.orig = text;
+      td.dataset.orig = text; td.dataset.suffix = suffix; td.dataset.num = td.dataset.base = c.v == null ? "" : String(c.v);
       if (c.f) S.calc.set(coord, td);
+      S.calcRC.set(r.row + "|" + col, td);
       return td;
-    }));
+    };
+    return el("tr", { class: "k-" + r.kind }, el("td", { class: "lab" }, label),
+      cols.map(cell), latest ? el("td", { class: "gap" }) : null, extra.map(cell));
   });
   return el("div", { class: "tbl" }, el("table", { class: "ledger" }, el("thead", {}, head), el("tbody", {}, body)));
 }
@@ -257,7 +355,7 @@ function onCellInput(inp) {
   const val = raw === "" ? null : Number(raw);
   if ((val === null && orig === null) || (val !== null && orig !== null && Math.abs(val - orig) < 1e-9)) { S.stage.delete(key); td.classList.remove("staged"); }
   else { S.stage.set(key, { row, col, value: val }); td.classList.add("staged"); }
-  updateBar(); schedulePreview();
+  updateBar(); refreshSummary(); schedulePreview();
 }
 function cellKey(e, inp) {
   const col = inp.dataset.col, row = +inp.dataset.row;
@@ -271,141 +369,254 @@ function cellKey(e, inp) {
 }
 function updateBar() {
   const bar = $("#savebar"); if (!bar) return;
-  const n = S.stage.size;
+  const n = S.stage.size + (S.rateDirty ? 1 : 0);
   bar.hidden = n === 0;
   const btn = $("#saveBtn"); if (btn) btn.disabled = n === 0;
-  $("#savetext").textContent = `${n} cell${n === 1 ? "" : "s"} changed. Not saved to Excel yet.`;
+  const parts = [];
+  if (S.stage.size) parts.push(`${S.stage.size} cell${S.stage.size === 1 ? "" : "s"}`);
+  if (S.rateDirty) parts.push("count / rate");
+  $("#savetext").textContent = `${parts.join(" and ")} changed. Not saved to Excel yet.`;
 }
 function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(runPreview, 220); }
 async function runPreview() {
-  const edits = [...S.stage.values()].filter(e => e.text == null).map(e => ({ row: e.row, col: e.col, value: e.value }));
+  const edits = [...S.stage.values()].map(e => ({ row: e.row, col: e.col, value: e.value }));
+  const rate = S.rateDirty ? { section_id: S.grid.section.id, value: Number(S.rate.value) } : null;
   const my = ++previewSeq;
   let changes = [];
-  if (edits.length) {
-    try { changes = (await api("POST", "/api/preview", { workbook_id: curWid(), edits })).changes; } catch (_) { return; }
+  if (edits.length || rate) {
+    try { changes = (await api("POST", "/api/preview", { workbook_id: curWid(), sheet: S.sheet, edits, rate })).changes; } catch (_) { return; }
   }
   if (my !== previewSeq || !S.calc) return;
   const by = Object.fromEntries(changes.map(c => [c.coord, c]));
   for (const [coord, td] of S.calc) {
     const c = by[coord];
-    if (c) { td.textContent = c.err ? "—" : fmt(c.v); td.classList.add("prev"); td.title = "Recalculated preview (not saved yet)"; }
-    else if (td.classList.contains("prev")) { td.textContent = td.dataset.orig; td.classList.remove("prev"); }
+    if (c) {
+      td.textContent = c.err ? "—" : fmt(c.v) + (td.dataset.suffix || "");
+      td.dataset.num = c.err ? "" : String(c.v);
+      td.classList.add("prev"); td.title = "Recalculated preview (not saved yet)";
+    } else if (td.classList.contains("prev")) {
+      td.textContent = td.dataset.orig; td.dataset.num = td.dataset.base; td.classList.remove("prev");
+    }
   }
+  refreshSummary();
 }
 const saveStaged = guard(async () => {
   if (!dirty()) { toast("Nothing to save."); return; }
-  const edits = [...S.stage.values()].map(e => e.text != null ? { row: e.row, col: e.col, text: e.text } : { row: e.row, col: e.col, value: e.value });
-  const r = await api("PUT", "/api/cells", { workbook_id: curWid(), edits });
-  S.stage.clear();
-  toast(r.queued ? r.message : `Saved to Excel: ${r.cells_written} cell(s)` + (r.cells_created ? `, ${r.cells_created} created in the sheet's format` : "") + ". Totals updated.");
+  const wid = curWid(), parts = [];
+  if (S.rateDirty) {
+    const r = await api("PUT", "/api/week-rate", { workbook_id: wid, section_id: S.grid.section.id, rate: Number(S.rate.value.trim()),
+      count: S.rate.count.trim() !== S.rate.orig.count.trim() ? S.rate.count.trim() : null });
+    S.rateDirty = false;
+    parts.push(r.linked_now ? "rate linked to the wages formulas" : "count / rate");
+  }
+  if (S.stage.size) {
+    const edits = [...S.stage.values()].map(e => ({ row: e.row, col: e.col, value: e.value }));
+    const r = await api("PUT", "/api/cells", { workbook_id: wid, sheet: S.sheet, edits });
+    S.stage.clear();
+    parts.push(r.queued ? r.message : `${r.cells_written} cell(s)` + (r.cells_created ? ` (${r.cells_created} created in the sheet's format)` : ""));
+  }
+  toast("Saved to Excel: " + parts.join(", ") + ". Totals updated.");
   await poll(); render();
 });
+
+/* ---- employees: add (+), rename, remove (×) in the latest week of a sheet */
+function openAddEmployee() {
+  if (!confirmLeave()) return;
+  const input = el("input", { type: "text", maxlength: 30, placeholder: "Employee name", "aria-label": "New employee name", autocomplete: "off" });
+  const msg = el("div", { class: "banner", hidden: true });
+  let modal, similar = null;                                   // similar = the name that was typed and the existing names it resembles
+  const show = (text, withChoices) => {
+    msg.hidden = false; msg.replaceChildren(el("div", {}, text));
+    if (similar) {
+      msg.append(el("div", { class: "row", style: "margin-top:8px" },
+        withChoices ? similar.list.map(n => el("button", { class: "btn sm", onclick: () => submit(n, false) }, `It's ${n}`)) : null,
+        el("button", { class: "btn sm", onclick: () => submit(similar.name, true) }, `Add "${similar.name}" as a new person`)));
+    }
+  };
+  const submit = async (name, force) => {
+    msg.hidden = true;
+    try {
+      await api("POST", "/api/week-employee", { workbook_id: curWid(), section_id: S.week, name, force: !!force });
+      modal.close(); toast(`${name} added to this week as a new column, with the same formulas and formatting.`); await poll(); render();
+    } catch (e) {
+      if (e.data && e.data.code === "similar") { similar = { name, list: e.data.similar }; show(errorText(e), true); }
+      else show(errorText(e), false);
+    }
+  };
+  modal = openModal({ title: "Add an employee",
+    body: el("div", {}, el("p", { class: "muted" }, "Adds a new column to this week with the same formulas and formatting as the other employees. Earlier weeks are not changed."),
+      el("label", {}, "Name", input), msg),
+    actions: close => [el("button", { class: "btn", onclick: close }, "Cancel"),
+      el("button", { class: "btn pri", onclick: () => {
+        const n = input.value.trim().replace(/\s+/g, " ");
+        similar = null;
+        if (!n) { show("Enter a name.", false); return; }
+        submit(n, false);
+      } }, "Add employee")] });
+  input.addEventListener("keydown", e => { if (e.key === "Enter") modal.back.querySelector("button.pri").click(); });
+}
+function openRemove(c, n) {
+  if (!confirmLeave()) return;
+  openModal({ title: `Remove ${c.employee}?`,
+    body: el("p", {}, `This removes ${c.employee}'s column from Week ${S.grid.section.seq}` + (n ? `, including ${n} value${n === 1 ? "" : "s"} entered in it` : "") + `. Earlier weeks are not changed. The workbook is backed up first.`),
+    actions: close => [el("button", { class: "btn", onclick: close }, "Cancel"),
+      el("button", { class: "btn pri danger-solid", onclick: guard(async () => {
+        await api("POST", "/api/week-employee/remove", { workbook_id: curWid(), section_id: S.week, col: c.col });
+        close(); toast(`${c.employee} removed from this week.`); await poll(); render();
+      }) }, "Remove")] });
+}
+function openRename(c) {
+  if (!confirmLeave()) return;
+  const input = el("input", { type: "text", maxlength: 30, value: c.employee, "aria-label": "New name", autocomplete: "off" });
+  let all = true;
+  openModal({ title: `Rename ${c.employee}`,
+    body: el("div", {}, el("label", {}, "New name", input),
+      el("div", { class: "radios" },
+        el("label", { class: "radio" }, el("input", { type: "radio", name: "scope", checked: true, onchange: () => { all = true; } }), " Rename in all weeks (keeps their history together)"),
+        el("label", { class: "radio" }, el("input", { type: "radio", name: "scope", onchange: () => { all = false; } }), " This week only"))),
+    actions: close => [el("button", { class: "btn", onclick: close }, "Cancel"),
+      el("button", { class: "btn pri", onclick: guard(async () => {
+        const r = await api("POST", "/api/week-employee/rename", { workbook_id: curWid(), section_id: S.week, col: c.col, name: input.value.trim(), all_weeks: all });
+        close(); toast(r.changed ? `Renamed in ${r.changed} header cell${r.changed === 1 ? "" : "s"}.` : "Name unchanged."); await poll(); render();
+      }) }, "Rename")] });
+}
 
 /* ---- Add Entry: append a new empty week below the last one (same format as the latest week) */
 const openNewWeek = guard(async () => {
   if (!confirmLeave()) return;
   const wid = curWid();
-  const sug = await api("GET", "/api/new-week?workbook_id=" + wid);
-  const start = el("input", { type: "date", value: sug.start, "aria-label": "Week starts" });
-  const end = el("input", { type: "date", value: sug.end, "aria-label": "Week ends" });
-  start.addEventListener("change", () => {
-    if (!start.value) return;
-    const d = new Date(start.value + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 6);
-    end.value = d.toISOString().slice(0, 10);
-  });
-  const close = () => { back.remove(); document.removeEventListener("keydown", onKey); };
-  const onKey = e => { if (e.key === "Escape") close(); };
-  const create = el("button", { class: "btn pri", disabled: sug.last_is_empty, onclick: guard(async () => {
-    create.disabled = true;
-    try {
-      const r = await api("POST", "/api/new-week", { workbook_id: wid, week_start: start.value, week_end: end.value });
-      S.week = r.section_id; close();
-      toast(`Week ${r.seq} (${r.label}) added to the Excel file below Week ${sug.last_seq}. Type the entries, then Save to Excel.`);
-      await poll(); render();
-    } finally { create.disabled = false; }
-  }) }, "Create week");
-  const back = el("div", { class: "modal-back", role: "dialog", "aria-modal": "true", "aria-label": "Add Entry: new week", onclick: e => { if (e.target === back) close(); } },
-    el("div", { class: "modal" },
-      el("h2", {}, "Add Entry: new week"),
-      sug.last_is_empty
-        ? el("div", { class: "banner" }, `Week ${sug.last_seq} (${sug.last_label.trim()}) is still empty. Fill it in before adding another week.`)
-        : el("p", { class: "muted" }, `Adds an empty week below Week ${sug.last_seq} (${sug.last_label.trim()}) in your Excel file, with the same layout, formatting, formulas and employee columns, and the dates above it like every other week. Your workbook is backed up first.`),
-      el("div", { class: "row", style: "margin:12px 0" }, el("label", {}, "Week starts", start), el("label", {}, "Week ends", end)),
-      el("div", { class: "row", style: "justify-content:flex-end" }, el("button", { class: "btn", onclick: close }, "Cancel"), create)));
-  document.body.append(back);
-  document.addEventListener("keydown", onKey);
-  start.focus();
+  const sug = await api("GET", `/api/new-week?workbook_id=${wid}&sheet=${encodeURIComponent(S.sheet)}`);
+  const d = dateInputs(sug.start, sug.end);
+  openModal({ title: "Add Entry: new week",
+    body: el("div", {}, sug.last_is_empty
+      ? el("div", { class: "banner" }, `Week ${sug.last_seq} (${sug.last_label.trim()}) is still empty. Fill it in before adding another week.`)
+      : el("p", { class: "muted" }, `Adds an empty week below Week ${sug.last_seq} (${sug.last_label.trim()}) in sheet "${sug.sheet}", with the same layout, formatting, formulas and employees, and the dates above it like every other week. Your workbook is backed up first.`), d.row),
+    actions: close => [el("button", { class: "btn", onclick: close }, "Cancel"),
+      el("button", { class: "btn pri", disabled: sug.last_is_empty, onclick: guard(async () => {
+        const r = await api("POST", "/api/new-week", { workbook_id: wid, sheet: S.sheet, week_start: d.start.value, week_end: d.end.value });
+        S.week = r.section_id; close();
+        toast(`Week ${r.seq} (${r.label}) added below Week ${sug.last_seq}. Type the entries, then Save to Excel.`);
+        await poll(); render();
+      }) }, "Create week")] });
 });
 
-/* ---- find & export mode (filters, live calculations, exports) */
-function parseWeeks(s) {
-  const out = [];
-  for (const part of s.split(",").map(x => x.trim()).filter(Boolean)) {
-    const m = part.match(/^(\d+)\s*-\s*(\d+)$/);
-    if (m) for (let i = +m[1]; i <= +m[2] && out.length < 500; i++) out.push(i);
-    else if (/^\d+$/.test(part)) out.push(+part);
+/* ---- New year sheet */
+const openNewSheet = guard(async () => {
+  if (!confirmLeave()) return;
+  const wid = curWid();
+  const sug = await api("GET", "/api/sheets/suggest?workbook_id=" + wid);
+  const name = el("input", { type: "text", maxlength: 31, value: sug.name, "aria-label": "Sheet name", autocomplete: "off" });
+  const d = dateInputs(sug.start, sug.end);
+  openModal({ title: "New year sheet",
+    body: el("div", {}, el("p", { class: "muted" }, `Creates a new sheet in this workbook with the same layout, formatting and employees as the latest week of "${sug.template_sheet}", starting with one empty week. Your existing sheets${sug.sheets.length > 1 ? " (" + sug.sheets.join(", ") + ")" : ""} and all their entries stay exactly as they are.`),
+      el("label", {}, "Sheet name (usually the year)", name), el("p", { class: "muted small", style: "margin:12px 0 0" }, "First week"), d.row),
+    actions: close => [el("button", { class: "btn", onclick: close }, "Cancel"),
+      el("button", { class: "btn pri", onclick: guard(async () => {
+        const r = await api("POST", "/api/sheets", { workbook_id: wid, name: name.value.trim(), week_start: d.start.value, week_end: d.end.value });
+        S.sheet = r.sheet; S.week = r.section_id; close();
+        toast(`Sheet "${r.sheet}" created with its first week (${r.label}).`); await poll(); render();
+      }) }, "Create sheet")] });
+});
+
+/* ---- find & export mode: weeks x employees, in the sketch's format */
+/* Week numbers: "5-55", "1-5, 9", "5 to 55", "55-5" (order does not matter), separated by comma, semicolon or space.
+   Anything else is an error shown next to the box, never silently ignored. */
+function parseWeeks(input) {
+  const text = String(input || "").trim();
+  if (!text) return { list: [], error: null };
+  const norm = text.replace(/\s*[-–—]\s*/g, "-").replace(/\s+to\s+/gi, "-");
+  const out = new Set();
+  for (const tok of norm.split(/[,;\s]+/).filter(Boolean)) {
+    let lo, hi, m;
+    if ((m = tok.match(/^(\d{1,4})$/))) lo = hi = +m[1];
+    else if ((m = tok.match(/^(\d{1,4})-(\d{1,4})$/))) { lo = +m[1]; hi = +m[2]; if (lo > hi) [lo, hi] = [hi, lo]; }
+    else return { list: [], error: `“${tok}” is not a week number. Use numbers or ranges like 5-55 or 1-5, 9.` };
+    if (lo < 1) return { list: [], error: "Week numbers start at 1." };
+    for (let i = lo; i <= hi; i++) { out.add(i); if (out.size > 500) return { list: [], error: "Choose up to 500 weeks at a time." }; }
   }
-  return out;
+  return { list: [...out].sort((a, b) => a - b), error: null };
 }
-const KINDS = ["prodn", "wages", "days", "entry", "ob", "cb", "pc", "waste", "total", "summary", "ratio", "avg_pro", "avg_wage_per_day", "note"];
 function filtersFromUI() {
-  const f = S.f, o = baseF();
+  const f = S.f, o = { workbook_ids: [curWid()] };
+  const sh = f.sheet === null ? S.sheet : f.sheet;           // default: the sheet you are looking at, so week numbers are unambiguous
+  if (sh) o.sheets = [sh];
   if (f.dateFrom) o.date_from = f.dateFrom;
   if (f.dateTo) o.date_to = f.dateTo;
-  const w = parseWeeks(f.weeks); if (w.length) o.seqs = w;
+  const w = parseWeeks(f.weeks);
+  if (w.list.length) o.seqs = w.list;
   if (f.emps.length) o.employee_ids = f.emps.map(Number);
-  if (f.kinds.length) o.kinds = f.kinds;
-  if (f.vmin !== "") o.value_min = Number(f.vmin);
-  if (f.vmax !== "") o.value_max = Number(f.vmax);
-  if (f.rmin !== "") o.row_min = Number(f.rmin);
-  if (f.rmax !== "") o.row_max = Number(f.rmax);
-  if (f.text) o.text = f.text;
-  return o;
+  const dateError = f.dateFrom && f.dateTo && f.dateFrom > f.dateTo ? "The From date is after the To date." : null;
+  return { filters: o, weekError: w.error || dateError, dateError };
 }
 let debounce;
-function filterForm(emps, onChange) {
-  const f = S.f, ch = key => { S.focusKey = key; clearTimeout(debounce); debounce = setTimeout(onChange, 250); };
-  const inp = (label, key, attrs = {}) => el("label", {}, label, el("input", { ...attrs, "data-key": key, value: f[key], oninput: e => { f[key] = e.target.value; ch(key); } }));
-  const multi = (label, key, options) => el("label", {}, label, el("select", { multiple: true, size: 4, "data-key": key, onchange: e => { f[key] = [...e.target.selectedOptions].map(o => o.value); ch(key); } },
-    options.map(([v, t]) => el("option", { value: v, selected: f[key].includes(String(v)) }, t))));
-  return el("div", { class: "card", style: "margin-bottom:14px" }, el("div", { class: "row" },
-    inp("From", "dateFrom", { type: "date" }), inp("To", "dateTo", { type: "date" }),
-    inp("Week numbers", "weeks", { placeholder: "e.g. 1-5, 9" }),
-    multi("Employees", "emps", emps.map(e => [String(e.id), e.display_name])),
-    multi("Cell type", "kinds", KINDS.map(k => [k, k])),
-    inp("Value from", "vmin", { type: "number", step: "any" }), inp("Value to", "vmax", { type: "number", step: "any" }),
-    inp("Excel row from", "rmin", { type: "number" }), inp("Excel row to", "rmax", { type: "number" }),
-    inp("Search text", "text", { placeholder: "notes, labels" }),
-    el("button", { class: "btn", onclick: () => { Object.assign(S.f, { dateFrom: "", dateTo: "", weeks: "", emps: [], kinds: [], vmin: "", vmax: "", rmin: "", rmax: "", text: "" }); render(); } }, "Reset")));
+function filterForm(emps, onChange, sheets, weekError) {
+  const f = S.f, ch = key => { S.focusKey = key; clearTimeout(debounce); debounce = setTimeout(onChange, 300); };
+  const cur = f.sheet === null ? S.sheet : f.sheet;
+  const sheetSel = sheets.length > 1 ? el("label", {}, "Sheet", el("select", { "data-key": "sheet", onchange: e => { f.sheet = e.target.value; ch("sheet"); } },
+    el("option", { value: "", selected: cur === "" }, "All sheets"), sheets.map(n => el("option", { value: n, selected: cur === n }, n)))) : null;
+  const weeks = el("label", { class: weekError && !/date/i.test(weekError) ? "has-err" : "" }, "Week numbers",
+    el("input", { type: "text", placeholder: "e.g. 5-55 or 1-5, 9", "data-key": "weeks", value: f.weeks, autocomplete: "off", "aria-invalid": weekError && !/date/i.test(weekError) ? "true" : "false",
+      oninput: e => { f.weeks = e.target.value; ch("weeks"); } }),
+    weekError && !/date/i.test(weekError) ? el("small", { class: "err", role: "alert" }, weekError) : el("small", { class: "muted" }, "Counted within each sheet. Blank = all weeks."));
+  const date = (label, key) => el("label", {}, label, el("input", { type: "date", "data-key": key, value: f[key], oninput: e => { f[key] = e.target.value; ch(key); } }));
+  const multi = el("label", {}, "Employees", el("select", { multiple: true, size: 4, "data-key": "emps", onchange: e => { f.emps = [...e.target.selectedOptions].map(o => o.value); ch("emps"); } },
+    emps.map(e => el("option", { value: String(e.id), selected: f.emps.includes(String(e.id)) }, e.display_name))));
+  const dateErr = weekError && /date/i.test(weekError) ? el("div", { class: "err", role: "alert", style: "margin-top:8px;font-size:12.5px" }, weekError) : null;
+  return el("div", { class: "card", style: "margin-bottom:14px" }, el("div", { class: "row" }, sheetSel, weeks, date("From date", "dateFrom"), date("To date", "dateTo"), multi,
+    el("button", { class: "btn", onclick: () => { Object.assign(S.f, { sheet: null, dateFrom: "", dateTo: "", weeks: "", emps: [] }); render(); } }, "Reset")), dateErr);
 }
-const statCards = st => el("div", { class: "grid cards", style: "margin-bottom:14px" },
-  ["sum", "average", "min", "max", "count", "median"].map(k => card(k.toUpperCase(), k === "count" ? fmt(st[k], 0) : fmt(st[k]))));
+function missingNote(m) {
+  if (!m.missing.length) return "";
+  const where = Object.entries(m.max_seq).map(([s, n]) => `${s} has ${n} week${n === 1 ? "" : "s"}`).join("; ");
+  return `Week${m.missing.length === 1 ? "" : "s"} ${m.missing.join(", ")} ${m.missing.length === 1 ? "does" : "do"} not exist (${where}).`;
+}
+function matrixTable(m) {
+  if (!m.weeks.length) return el("div", { class: "card empty" }, "No weeks match these filters. " + missingNote(m));
+  const multi = m.sheets.length > 1, emps = m.employees, t = m.totals, all = m.all;
+  const open = w => () => { if (!confirmLeave()) return; S.sheet = w.sheet; S.week = w.section_id; S.mode = "sheet"; render(); };
+  const head = el("tr", {}, el("th", { class: "wk" }, "Weeks"), emps.map(e => el("th", { class: "num" }, e.name)),
+    el("th", { class: "num sum", title: "All employees" }, "All employees"));
+  const rows = m.weeks.map(w => el("tr", { class: "click", title: "Open this week in the week sheet", onclick: open(w) },
+    el("td", { class: "wk" }, el("b", {}, (multi ? w.sheet + " · " : "") + "Week " + w.seq), el("small", {}, w.label)),
+    emps.map(e => { const v = w.values[String(e.id)]; return el("td", { class: "num" + (v ? "" : " absent"), title: v ? "" : `${e.name} is not in this week` }, v && v.production != null ? fmt(v.production) : ""); }),
+    el("td", { class: "num sum" }, w.total == null ? "" : fmt(w.total))));
+  const foot = (label, key, fmtFn, sumHtml, tip) => el("tr", { class: "foot" }, el("td", { class: "wk", title: tip || "" }, label),
+    emps.map(e => el("td", { class: "num" }, fmtFn(t[String(e.id)][key]))), el("td", { class: "num sum" }, sumHtml));
+  const sumCell = (value, caption, sub) => [el("div", {}, value), el("small", {}, caption), sub ? el("small", {}, sub) : null];
+  const f2 = v => v == null ? "—" : fmt(v);
+  const footer = [
+    foot("TOTAL PRODN", "production", f2, sumCell(fmt(all.production), "SUM(TOT PRODN)")),
+    foot("TOTAL Waste", "waste", f2, sumCell(fmt(all.waste), "SUM(TOT WASTE)", all.waste_pct == null ? null : fmt(all.waste_pct) + " % of production")),
+    foot("TOTAL Wages", "wages", f2, sumCell(fmt(all.wages), "SUM(TOT WAGES)")),
+    foot("Days", "days", v => fmt(v, 0), "", "Days = the number of weeks the employee is in × 7"),
+    foot("Avg pro", "avg_pro", f2, "", "Avg pro = TOTAL PRODN ÷ Days"),
+  ];
+  return el("div", { class: "tbl matrix-wrap" }, el("table", { class: "matrix" }, el("thead", {}, head), el("tbody", {}, rows), el("tfoot", {}, footer)));
+}
 async function findMode() {
-  const emps = (await api("GET", "/api/employees")).employees;
-  const filters = filtersFromUI();
-  const res = await api("POST", "/api/query", { filters, limit: 500 });
+  const wid = curWid();
+  const [empData, sheetList] = await Promise.all([api("GET", "/api/employees"), api("GET", "/api/sheets?workbook_id=" + wid)]);
+  const { filters, weekError } = filtersFromUI();
+  const m = weekError ? null : await api("POST", "/api/matrix", filters);
   const exp = kind => guard(async () => {
-    const r = await api("POST", "/api/export/" + kind, { filters, workbook_id: kind === "workbook" ? curWid() : (S.wid || null) });
+    const r = await api("POST", "/api/export/" + kind, { filters, workbook_id: wid });
     S.lastExport = r; toast("Export saved: " + r.path); render();
   });
-  const rows = res.rows.slice();
-  if (S.sort.key) rows.sort((a, b) => ((a[S.sort.key] ?? "") > (b[S.sort.key] ?? "") ? 1 : -1) * S.sort.dir);
-  const th = (label, key, num) => el("th", { class: num ? "num" : "", onclick: () => { S.sort = { key, dir: S.sort.key === key ? -S.sort.dir : 1 }; render(); } }, label);
-  const jump = r => () => { if (!confirmLeave()) return; S.wid = r.workbook_id; S.week = r.section_id; S.mode = "sheet"; S.highlight = { row: r.row, col: r.col }; renderTop(); render(); };
+  const first = m && m.weeks[0], last = m && m.weeks[m.weeks.length - 1];
+  const summary = !m ? null : m.weeks.length
+    ? `${m.all.weeks} week${m.all.weeks === 1 ? "" : "s"} (${first.seq === last.seq ? "Week " + first.seq : `Week ${first.seq} to ${last.seq}`}) · ${m.employees.length} employee${m.employees.length === 1 ? "" : "s"}`
+    : "No weeks";
   return el("div", {},
-    el("p", { class: "sub" }, "Combine filters to find exact cells and see the calculations for the result. Click a row to open it in the week sheet. Exports are always new files; your workbook is never changed."),
-    filterForm(emps, render), statCards(res.stats),
-    el("div", { class: "row", style: "margin-bottom:12px" },
-      el("button", { class: "btn pri", onclick: exp("filtered") }, "Export filtered data"),
-      el("button", { class: "btn", onclick: exp("summary") }, "Export summary report"),
+    el("p", { class: "sub" }, "Each row is a week and each column an employee (their PRODN for that week), with the totals underneath. Click a week to open it. Exports are always new files; your workbook is never changed."),
+    filterForm(empData.employees, render, sheetList.map(x => x.name), weekError),
+    el("div", { class: "row", style: "margin-bottom:12px;align-items:center" },
+      el("button", { class: "btn pri", disabled: !!weekError, onclick: exp("filtered") }, "Export filtered data"),
+      el("button", { class: "btn", disabled: !!weekError, onclick: exp("summary") }, "Export summary report"),
       el("button", { class: "btn", onclick: exp("workbook") }, "Export complete workbook"),
-      el("span", { class: "muted" }, `${fmt(res.total, 0)} matching cells` + (res.total > 500 ? " (first 500 shown)" : ""))),
+      summary ? el("span", { class: "muted" }, summary) : null),
+    m && m.missing.length ? el("div", { class: "banner" }, missingNote(m)) : null,
     S.lastExport ? el("div", { class: "banner info" }, "Last export: ", el("a", { href: `/api/exports/${S.lastExport.id}/download` }, "download"), "  ·  " + S.lastExport.path) : null,
-    el("div", { class: "tbl" }, el("table", {}, el("thead", {}, el("tr", {}, th("Workbook", "workbook"), th("Week", "week_no", true), th("Week label", "week_label"),
-      th("Employee", "employee"), th("Type", "kind"), th("Row label", "row_label"), th("Value", "value_num", true), th("Text", "value_text"), th("Cell", "cell"))),
-      el("tbody", {}, rows.map(r => el("tr", { class: "click", title: "Open in the week sheet", onclick: jump(r) }, el("td", {}, r.workbook), el("td", { class: "num" }, r.week_no), el("td", {}, r.week_label), el("td", {}, r.employee || ""),
-        el("td", {}, r.kind), el("td", {}, r.row_label), el("td", { class: "num" }, r.value_num != null ? fmt(r.value_num) : r.cached_error ? "—" : ""),
-        el("td", {}, r.value_text || ""), el("td", {}, r.cell)))))));
+    weekError ? el("div", { class: "card empty" }, "Fix the filter above to see the table.") : matrixTable(m));
 }
 
 /* ---- employees mode */
@@ -451,9 +662,9 @@ async function vWorkbooks() {
     el("p", { class: "sub" }, "Excel stays the source of truth. The app re-reads a workbook whenever it is saved, even while it is open in Excel."),
     el("div", { class: "row", style: "margin-bottom:16px" }, el("label", {}, "Add a workbook", pathIn), el("button", { class: "btn pri", onclick: add }, "Add")),
     items,
-    cmp ? el("div", { style: "margin:18px 0" }, el("h2", {}, "Compare workbooks"), el("div", { class: "tbl" }, el("table", {}, el("thead", {}, el("tr", {}, ["Workbook", "Production", "Employee wages", "Weekly wage total", "Weeks", "Days"].map((h, i) => el("th", { class: i ? "num" : "" }, h)))),
+    cmp ? el("div", { style: "margin:18px 0" }, el("h2", {}, "Compare workbooks"), el("div", { class: "tbl" }, el("table", {}, el("thead", {}, el("tr", {}, ["Workbook", "Production", "Employee wages", "Weeks", "Days"].map((h, i) => el("th", { class: i ? "num" : "" }, h)))),
       el("tbody", {}, cmp.map(c => el("tr", {}, el("td", {}, c.name), el("td", { class: "num" }, fmt(c.total_production)), el("td", { class: "num" }, fmt(c.total_employee_wages)),
-        el("td", { class: "num" }, fmt(c.weekly_wage_total_as_in_excel)), el("td", { class: "num" }, c.weeks), el("td", { class: "num" }, fmt(c.working_days, 1)))))))) : null,
+        el("td", { class: "num" }, c.weeks), el("td", { class: "num" }, fmt(c.working_days, 1)))))))) : null,
     rep);
 }
 function reportView(r) {

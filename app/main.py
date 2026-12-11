@@ -19,6 +19,8 @@ STATIC = config.APP_DIR / "static"
 
 class Filters(BaseModel):
     workbook_ids: list[int] | None = None
+    sheets: list[str] | None = None
+    section_ids: list[int] | None = None
     seqs: list[int] | None = None
     date_from: str | None = None
     date_to: str | None = None
@@ -55,15 +57,46 @@ class EditItem(BaseModel):
     text: str | None = None
 
 
+class RateHint(BaseModel):
+    section_id: int
+    value: float | None = None
+
+
 class CellsBody(BaseModel):
     workbook_id: int
-    edits: list[EditItem]
+    edits: list[EditItem] = []
+    sheet: str | None = None
+    rate: RateHint | None = None
 
 
 class NewWeekBody(BaseModel):
     workbook_id: int
     week_start: str
     week_end: str
+    sheet: str | None = None
+
+
+class NewSheetBody(BaseModel):
+    workbook_id: int
+    name: str
+    week_start: str
+    week_end: str
+
+
+class RateBody(BaseModel):
+    workbook_id: int
+    section_id: int
+    rate: float
+    count: str | None = None
+
+
+class EmployeeBody(BaseModel):
+    workbook_id: int
+    section_id: int
+    name: str | None = None
+    col: str | None = None
+    force: bool = False
+    all_weeks: bool = True
 
 
 class AliasBody(BaseModel):
@@ -102,7 +135,7 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
 
     @app.exception_handler(ServiceError)
     async def _svc_err(_req: Request, exc: ServiceError):
-        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+        return JSONResponse({"detail": str(exc), **exc.extra}, status_code=exc.status)
 
     @app.exception_handler(Exception)
     async def _unexpected(_req: Request, exc: Exception):
@@ -158,7 +191,7 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
             if not s:
                 raise ServiceError("Unknown week.", 404)
             with c:
-                c.execute("INSERT OR REPLACE INTO week_overrides VALUES(?,?,?,?,?)", (s["workbook_id"], s["label_norm"], b.week_start, b.week_end, b.reason))
+                c.execute("INSERT OR REPLACE INTO week_overrides VALUES(?,?,?,?,?)", (s["workbook_id"], f"{s['sheet']}::{s['label_norm']}", b.week_start, b.week_end, b.reason))
             return s["workbook_id"]
         wid = q(f)
         return svc.refresh(wid, "override")
@@ -169,8 +202,8 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
         return q(lambda c: analytics.overview(c, b.model_dump()))
 
     @app.get("/api/weeks")
-    def weeks(workbook_id: int):
-        return q(lambda c: analytics.weeks_list(c, workbook_id))
+    def weeks(workbook_id: int, sheet: str | None = None):
+        return q(lambda c: analytics.weeks_list(c, workbook_id, sheet))
 
     @app.get("/api/weeks/{section_id}")
     def week(section_id: int):
@@ -182,6 +215,10 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
     @app.post("/api/query")
     def query(b: QueryBody):
         return q(lambda c: analytics.query_entries(c, b.filters.model_dump(), b.limit, b.offset))
+
+    @app.post("/api/matrix")
+    def matrix(b: Filters):
+        return q(lambda c: analytics.matrix(c, b.model_dump()))
 
     @app.post("/api/summary")
     def summary(b: Filters):
@@ -216,20 +253,48 @@ def create_app(data_dir=None, start_monitor=True) -> FastAPI:
         return svc.edit_cell(b.workbook_id, b.row, b.col, b.value)
 
     @app.get("/api/new-week")
-    def new_week_suggestion(workbook_id: int):
-        return svc.suggest_week(workbook_id)
+    def new_week_suggestion(workbook_id: int, sheet: str | None = None):
+        return svc.suggest_week(workbook_id, sheet)
 
     @app.post("/api/new-week")
     def new_week(b: NewWeekBody):
-        return svc.add_week(b.workbook_id, b.week_start, b.week_end)
+        return svc.add_week(b.workbook_id, b.week_start, b.week_end, b.sheet)
+
+    @app.get("/api/sheets")
+    def sheets(workbook_id: int):
+        return svc.sheets(workbook_id)
+
+    @app.get("/api/sheets/suggest")
+    def sheet_suggestion(workbook_id: int):
+        return svc.suggest_sheet(workbook_id)
+
+    @app.post("/api/sheets")
+    def new_sheet(b: NewSheetBody):
+        return svc.add_sheet(b.workbook_id, b.name, b.week_start, b.week_end)
+
+    @app.put("/api/week-rate")
+    def week_rate(b: RateBody):
+        return svc.set_week_rate(b.workbook_id, b.section_id, b.rate, b.count)
+
+    @app.post("/api/week-employee")
+    def employee_add(b: EmployeeBody):
+        return svc.add_employee(b.workbook_id, b.section_id, b.name, b.force)
+
+    @app.post("/api/week-employee/remove")
+    def employee_remove(b: EmployeeBody):
+        return svc.remove_employee(b.workbook_id, b.section_id, b.col)
+
+    @app.post("/api/week-employee/rename")
+    def employee_rename(b: EmployeeBody):
+        return svc.rename_employee(b.workbook_id, b.section_id, b.col, b.name, b.all_weeks)
 
     @app.put("/api/cells")
     def put_cells(b: CellsBody):
-        return svc.edit_cells(b.workbook_id, [e.model_dump() for e in b.edits])
+        return svc.edit_cells(b.workbook_id, [e.model_dump() for e in b.edits], b.sheet)
 
     @app.post("/api/preview")
     def preview(b: CellsBody):
-        return {"changes": svc.preview(b.workbook_id, [e.model_dump() for e in b.edits])}
+        return {"changes": svc.preview(b.workbook_id, [e.model_dump() for e in b.edits], b.sheet, b.rate.model_dump() if b.rate else None)}
 
     @app.get("/api/pending")
     def pending():
